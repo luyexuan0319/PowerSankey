@@ -2,15 +2,17 @@
 #import "GlassPanel.h"
 #include <math.h>
 #import <CoreText/CoreText.h>
+#import <QuartzCore/QuartzCore.h>
 
 const CGFloat PFPanelWidth = 340;
-const CGFloat PFPanelHeight = 276;
-const CGFloat PFPanelCompactHeight = 218;
-static const CGFloat ChartH = 168;
+const CGFloat PFPanelHeight = 251;
+const CGFloat PFPanelCompactHeight = 166;
+static const CGFloat ChartH = 152;
 static const CGFloat ChartCompactH = 67;
 static const CGFloat ContentInset = 9;
 static const CGFloat ChartEdgeInset=1.2;
-static const CGFloat GraphY = 47;
+static const CGFloat GraphY = 38;
+static const NSTimeInterval PFDisclosureDuration=0.4;
 
 @interface PFPlane : NSView
 @end
@@ -79,10 +81,15 @@ static NSColor *rgb(CGFloat r,CGFloat g,CGFloat b) {
 // a flat template tint once for each symbol/appearance; no sweep or node layer
 // can change its color, and the glass behind it is never darkened to fake this.
 @interface PFGraphGlyph : PFDecorativeGlyph
+@property(nonatomic) BOOL active;
 @end
 @implementation PFGraphGlyph {
     NSImage *_ink,*_inkSource;
     NSAppearanceName _inkAppearance;
+}
+- (void)setActive:(BOOL)active {
+    if(_active==active)return;
+    _active=active;_ink=nil;self.needsDisplay=YES;
 }
 - (BOOL)allowsVibrancy {return NO;}
 - (void)viewDidChangeEffectiveAppearance {
@@ -100,6 +107,7 @@ static NSColor *rgb(CGFloat r,CGFloat g,CGFloat b) {
         BOOL dark=[scheme isEqual:NSAppearanceNameDarkAqua]||[scheme isEqual:NSAppearanceNameAccessibilityHighContrastDarkAqua];
         BOOL high=[scheme isEqual:NSAppearanceNameAccessibilityHighContrastDarkAqua]||[scheme isEqual:NSAppearanceNameAccessibilityHighContrastAqua];
         NSColor *solid=high?(dark?NSColor.whiteColor:NSColor.blackColor):(dark?rgb(230,229,228):rgb(61,62,65));
+        if(_active&&!high)solid=NSColor.controlAccentColor;
         NSImage *asset=[source copy];asset.template=NO;
         _ink=[NSImage imageWithSize:source.size flipped:NO drawingHandler:^BOOL(NSRect r){
             [asset drawInRect:r fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
@@ -117,8 +125,6 @@ static NSColor *rgb(CGFloat r,CGFloat g,CGFloat b) {
 }
 @end
 
-// Header controls, the specifications card, and the footer each have one
-// symmetric system glass outline. Diagram contours live only in LiquidBands.
 static const CGFloat PFSpecRadius=17;
 static NSColor *railColor(PFRail rail) {
     switch(rail) {
@@ -191,7 +197,7 @@ static NSString *railIcon(PFRail rail) {
         case PFRailMac:return @"laptopcomputer";
         case PFRailChip:return @"cpu";
         case PFRailDisplay:return @"display";
-        case PFRailOther:return @"ellipsis";
+        case PFRailOther:return @"circle.dashed";
         case PFRailCharge:return @"battery.100.bolt";
         case PFRailUSB:return @"cable.connector";
         case PFRailWiFi:return @"wifi";
@@ -237,7 +243,10 @@ static NSArray *PFTextLines(NSString *text,NSFont *font,NSColor *color,CGFloat w
     if(!text.length)return @[];
     for(NSArray *pair in @[@[@" W",@" W"],@[@" °C",@" °C"],@[@"≥ ",@"≥ "],@[@"≈ ",@"≈ "]])
         text=[text stringByReplacingOccurrencesOfString:pair[0] withString:pair[1]];
-    NSAttributedString *a=[[NSAttributedString alloc] initWithString:text attributes:@{NSFontAttributeName:font,NSForegroundColorAttributeName:color}];
+    // Resolve label ink in the drawing view, not the appearance of the
+    // sampling callback. A secondary label uses the same ink at lower opacity.
+    NSColor *ink=[color isEqual:NSColor.secondaryLabelColor]?NSColor.labelColor:color;
+    NSAttributedString *a=[[NSAttributedString alloc] initWithString:text attributes:@{NSFontAttributeName:font,NSForegroundColorAttributeName:ink}];
     CTTypesetterRef types=CTTypesetterCreateWithAttributedString((__bridge CFAttributedStringRef)a);
     NSMutableArray *lines=[NSMutableArray new];
     for(CFIndex pos=0,n=text.length;pos<n;){
@@ -263,6 +272,50 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
 + (BOOL)canDisplayNumber:(NSString *)value decimalSeparator:(NSString *)separator;
 @end
 
+// The on-screen summary and the exported technical report have different jobs.
+// Ratios stay numeric until display, independent of localized decimal separators.
+@interface PFDetailItem : NSObject
+@property(copy) NSString *name,*value,*help;
+@property CGFloat fraction;
+@property BOOL section;
+@end
+@implementation PFDetailItem
+@end
+static PFDetailItem *PFItem(NSString *name, NSString *value) {
+    PFDetailItem *item=[PFDetailItem new];
+    item.name=name;item.value=value?:@"";item.fraction=NAN;
+    return item;
+}
+static PFDetailItem *PFPart(NSString *name,double watts,double total) {
+    PFDetailItem *item=PFItem(name,PFWatts(watts));
+    if(total>.001&&isfinite(total)&&watts>=0&&watts<=total+.01){
+        item.fraction=MIN(1,watts/total);
+    }
+    return item;
+}
+
+// The percentage is also shown as text. No animated progress or minimum fill
+// that could make a zero reading look like consumption.
+@interface PFShareTrack : NSView
+@property CGFloat fraction;
+@end
+@implementation PFShareTrack
+- (BOOL)isAccessibilityElement {return NO;}
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    NSRect bar=self.bounds;
+    CGFloat radius=NSHeight(bar)/2;
+    [[NSColor.labelColor colorWithAlphaComponent:.09] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:radius yRadius:radius] fill];
+    if(_fraction>0){
+        bar.size.width*=_fraction;
+        [NSColor.controlAccentColor setFill];
+        radius=MIN(radius,bar.size.width/2);
+        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:radius yRadius:radius] fill];
+    }
+}
+@end
+
 @interface PFDetailDocument : PFPlane
 @property (copy) NSArray<NSNumber *> *dividers;
 @property CGFloat trailingInset;
@@ -274,7 +327,7 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
     [NSColor.separatorColor setFill];
     for(NSNumber *n in self.dividers){
         CGFloat y=n.doubleValue;
-        if(y>=NSMinY(dirty)&&y<NSMaxY(dirty))NSRectFill(NSMakeRect(pad,y,w-pad-self.trailingInset,.5));
+        if(y>=NSMinY(dirty)&&y<NSMaxY(dirty))NSRectFillUsingOperation(NSMakeRect(pad,y,w-pad-self.trailingInset,.5),NSCompositingOperationSourceOver);
     }
 }
 @end
@@ -289,34 +342,8 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
 @property BOOL semanticHeading, decorative;
 - (CGFloat)prepare:(NSString *)text font:(NSFont *)font color:(NSColor *)color width:(CGFloat)width align:(NSTextAlignment)align;
 - (NSDictionary *)inkStats;
-- (void)showNumber:(NSString *)value separator:(NSString *)separator presentation:(NSInteger)presentation
-          identity:(NSString *)identity rolling:(BOOL)rolling;
 @end
-@implementation PFDetailCell {
-    PFNumberView *_numeric;
-    NSString *_numericIdentity;
-    NSInteger _numericEpoch;
-}
-- (void)showNumber:(NSString *)value separator:(NSString *)separator presentation:(NSInteger)presentation
-          identity:(NSString *)identity rolling:(BOOL)rolling {
-    BOOL use=value.length&&_lines.count==1&&[PFNumberView canDisplayNumber:value decimalSeparator:separator];
-    if(!use){
-        if(_numeric&&!_numeric.hidden){
-            _numeric.hidden=YES;[_numeric setRollingAllowed:NO];self.needsDisplay=YES;
-        }
-        _numericIdentity=nil;return;
-    }
-    if(!_numeric){_numeric=[PFNumberView new];_numeric.hidden=YES;[self addSubview:_numeric];}
-    if(![_numericIdentity isEqual:identity]){
-        _numericIdentity=[identity copy];_numericEpoch++;
-        [_numeric setNumberContextRevision:_numericEpoch];
-    }
-    _numeric.frame=NSMakeRect(0,0,NSWidth(self.bounds),MIN(PFDetailLeading,NSHeight(self.bounds)));
-    [_numeric setDecimalSeparator:separator presentationRevision:presentation];
-    [_numeric setRollingAllowed:rolling];
-    [_numeric setNumberText:value size:11 alignment:1 detailFont:YES];
-    if(_numeric.hidden){_numeric.hidden=NO;self.needsDisplay=YES;}
-}
+@implementation PFDetailCell
 - (CGFloat)prepare:(NSString *)text font:(NSFont *)font color:(NSColor *)color width:(CGFloat)width align:(NSTextAlignment)align {
     if(![_text isEqual:text]||![_font isEqual:font]||![_color isEqual:color]||fabs(_lineWidth-width)>.01||_alignment!=align){
         _text=[text copy];_font=font;_color=color;_alignment=align;_lineWidth=width;
@@ -324,19 +351,32 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
     }
     return _lines.count*PFDetailLeading;
 }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    if(_text.length)_lines=PFTextLines(_text,_font,_color,_lineWidth);
+    self.needsDisplay=YES;
+}
 - (NSDictionary *)paint:(CGContextRef)ctx {
     NSRect ink=NSZeroRect;CGFloat baseline=PFDetailBaseline,available=NSWidth(self.bounds);
     for(id item in _lines){
         CTLineRef line=(__bridge CTLineRef)item;CGFloat w=CTLineGetTypographicBounds(line,NULL,NULL,NULL);
         CGFloat x=_alignment==NSTextAlignmentRight?available-w:_alignment==NSTextAlignmentCenter?(available-w)*.5:0;
-        NSRect r=PFInk(line,MAX(0,x),baseline,_numeric&&!_numeric.hidden?NULL:ctx);
+        NSRect r=PFInk(line,MAX(0,x),baseline,ctx);
         if(!NSIsEmptyRect(r))ink=NSIsEmptyRect(ink)?r:NSUnionRect(ink,r);
         baseline+=PFDetailLeading;
     }
     NSRect b=self.frame;ink=NSOffsetRect(ink,NSMinX(b),NSMinY(b));
     return @{@"frame":PFBox(b),@"ink":PFBox(ink),@"baseline":@(NSMinY(b)+PFDetailBaseline),@"lines":@(_lines.count),@"text":_text?:@""};
 }
-- (void)drawRect:(NSRect)dirty {(void)dirty;[self paint:NSGraphicsContext.currentContext.CGContext];}
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
+    CGContextSaveGState(ctx);
+    if([_color isEqual:NSColor.secondaryLabelColor]&&!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast)
+        CGContextSetAlpha(ctx,.76);
+    [self paint:ctx];
+    CGContextRestoreGState(ctx);
+}
 - (NSDictionary *)inkStats {return [self paint:NULL];}
 - (BOOL)isAccessibilityElement {return !self.decorative && !self.hidden && self.text.length>0;}
 - (NSString *)accessibilityRole {
@@ -346,89 +386,17 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
 - (id)accessibilityValue {return self.text;}
 @end
 
-@interface PFMeter : PFPlane
-@property double percent;
-@property NSColor *color;
-@property double limit;
-@property BOOL marker;
-@property (copy) NSString *readout;
-@property (copy) NSString *iconState;
-@property NSImage *statusImage;
-- (NSDictionary *)alignmentMetrics;
-- (void)applyNumberFormat:(NSString *)decimal presentation:(NSInteger)presentation context:(NSInteger)context rolling:(BOOL)rolling;
-@end
-@implementation PFMeter {
-    PFNumberView *_number;
-}
-- (void)applyNumberFormat:(NSString *)decimal presentation:(NSInteger)presentation context:(NSInteger)context rolling:(BOOL)rolling {
-    BOOL use=[PFNumberView canDisplayNumber:_readout decimalSeparator:decimal];
-    if(!use){_number.hidden=YES;[_number setRollingAllowed:NO];self.needsDisplay=YES;return;}
-    if(!_number){_number=[PFNumberView new];[self addSubview:_number];}
-    _number.frame=NSMakeRect(9,NSMidY(self.bounds)-8,44,16);
-    [_number setDecimalSeparator:decimal presentationRevision:presentation];
-    [_number setNumberContextRevision:context];
-    [_number setRollingAllowed:rolling];
-    [_number setNumberText:_readout size:11.1 alignment:2 detailFont:YES];
-    _number.hidden=NO;self.needsDisplay=YES;
-}
-- (void)drawRect:(NSRect)dirty {
-    (void)dirty;
-    NSRect r=self.bounds;
-    NSRect border=NSInsetRect(r,.5,.5);
-    CGFloat radius=NSHeight(border)*.5;
-    NSBezierPath *track=[NSBezierPath bezierPathWithRoundedRect:border xRadius:radius yRadius:radius];
-    [[NSColor.labelColor colorWithAlphaComponent:.105] setFill]; [track fill];
-    if(isfinite(_percent)&&_percent>0) {
-        NSRect fill=border;
-        fill.size.width=MIN(NSWidth(fill),MAX(8,MIN(100,_percent)*NSWidth(fill)/100));
-        CGFloat inset=MIN(NSWidth(fill)*.5,radius);
-        [NSGraphicsContext saveGraphicsState];[track addClip];
-        [[(_color?:NSColor.systemGreenColor) colorWithAlphaComponent:.52] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:fill xRadius:inset yRadius:inset] fill];
-        [NSGraphicsContext restoreGraphicsState];
-    }
-    [[NSColor.labelColor colorWithAlphaComponent:.20] setStroke]; track.lineWidth=.65; [track stroke];
-    if(_marker&&isfinite(_limit)&&_limit>0&&_limit<100) {
-        CGFloat x=r.size.width*_limit/100; CGFloat dotted=x-r.size.width*.05;
-        NSBezierPath *dash=[NSBezierPath bezierPath];
-        CGFloat d[]={1,5}; [dash setLineDash:d count:2 phase:0]; dash.lineCapStyle=NSLineCapStyleRound; dash.lineWidth=1.3;
-        [dash moveToPoint:NSMakePoint(dotted,1)]; [dash lineToPoint:NSMakePoint(dotted,r.size.height-1)];
-        [[NSColor.labelColor colorWithAlphaComponent:.55] setStroke]; [dash stroke];
-    
-    }
-    [self traceReadout:NSGraphicsContext.currentContext.CGContext];
-}
-- (NSDictionary *)traceReadout:(CGContextRef)ctx {
-    NSRect b=self.bounds;
-    NSFont *font=[NSFont monospacedDigitSystemFontOfSize:11.1 weight:NSFontWeightSemibold];
-    NSAttributedString *a=[[NSAttributedString alloc] initWithString:_readout?:@"—" attributes:@{NSFontAttributeName:font,NSForegroundColorAttributeName:NSColor.labelColor}];
-    CTLineRef line=CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)a);
-    CGRect raw=CTLineGetBoundsWithOptions(line,kCTLineBoundsUseGlyphPathBounds);
-    CGFloat center=NSMidY(b), baseline=center+CGRectGetMidY(raw);
-    NSRect glyph=PFInk(line,9-NSMinX(raw),baseline,_number&&!_number.hidden?NULL:ctx);CFRelease(line);
-    CGFloat cx=MIN(NSMaxX(b)-13,MAX(MAX(54,NSMaxX(glyph)+16),isfinite(_percent)?NSWidth(b)*_percent/200:54));
-    NSRect icon=NSMakeRect(cx-7.5,center-7.5,15,15);
-    if(ctx&&_statusImage){
-        NSSize n=_statusImage.size;
-        CGFloat k=15/MAX(1,MAX(n.width,n.height));
-        NSRect draw=NSMakeRect(cx-n.width*k*.5,center-n.height*k*.5,n.width*k,n.height*k);
-        [_statusImage drawInRect:draw fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
-    }
-    return @{@"track":PFBox(self.frame),@"ink":PFBox(NSOffsetRect(glyph,NSMinX(self.frame),NSMinY(self.frame))),
-       @"icon":PFBox(NSOffsetRect(icon,NSMinX(self.frame),NSMinY(self.frame))),@"inkDy":@(NSMidY(glyph)-center),
-       @"symbolDy":@(NSMidY(icon)-center),@"baseline":@(NSMinY(self.frame)+baseline),@"text":_readout?:@"—",@"symbol":_iconState?:@""};
-}
-- (NSDictionary *)alignmentMetrics{return [self traceReadout:NULL];}
-- (BOOL)isAccessibilityElement {return YES;}
-- (NSString *)accessibilityRole {return NSAccessibilityProgressIndicatorRole;}
-- (id)accessibilityValue {
-    return [_readout isEqualToString:@"—"]?PFL(@"电量未读取"):_readout?:PFL(@"电量未读取");
-}
-@end
-
 // Implemented in our SwiftUI module. Each path itself is the glass shape.
 @interface PFLiquidBandView : NSView
-- (void)setStreams:(NSArray<NSDictionary *> *)payload nodes:(NSArray<NSDictionary *> *)nodes animated:(BOOL)animated;
++ (CGFloat)easedGeometry:(double)phase;
++ (CGFloat)disclosureAmount:(double)phase opening:(BOOL)opening;
++ (double)disclosurePhaseForAmount:(CGFloat)amount opening:(BOOL)opening;
+- (void)prepareCompact:(NSArray *)small nodes:(NSArray *)smallNodes height:(CGFloat)smallHeight
+              expanded:(NSArray *)full nodes:(NSArray *)fullNodes height:(CGFloat)fullHeight opening:(BOOL)opening;
+- (void)showDisclosure:(CGFloat)amount;
+- (void)endDisclosure;
+- (void)setStreams:(NSArray<NSDictionary *> *)payload nodes:(NSArray<NSDictionary *> *)nodes
+       foldedLoads:(NSArray<NSString *> *)foldedLoads animated:(BOOL)animated;
 - (void)setDecimalSeparator:(NSString *)decimal presentationRevision:(NSInteger)revision;
 @property (copy) void (^didMoveNodes)(NSDictionary<NSString *,NSArray<NSNumber *> *> *);
 - (NSDictionary *)animationProbe;
@@ -475,14 +443,55 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
 }
 @end
 
+@interface PFHoverButton : NSButton
+@property(nonatomic) BOOL prominent, pfHovered, showsUpdate;
+@property(weak) PFGraphGlyph *graphGlyph;
+@end
+@implementation PFHoverButton
+- (instancetype)initWithFrame:(NSRect)frame {
+    if(!(self=[super initWithFrame:frame]))return nil;
+    [self setButtonType:NSButtonTypeMomentaryPushIn];
+    self.bordered=NO; self.title=@"";
+    [self setAccessibilityRole:NSAccessibilityButtonRole];
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)point {return [super hitTest:point]?self:nil;}
+- (void)setPfHovered:(BOOL)hovered {
+    if(_pfHovered==hovered)return;
+    _pfHovered=hovered;
+    [self refreshHighlight];
+}
+- (void)setProminent:(BOOL)prominent {
+    if(_prominent==prominent)return;
+    _prominent=prominent;[self refreshHighlight];
+}
+- (void)refreshHighlight {
+    _graphGlyph.active=_pfHovered||_prominent;
+    self.needsDisplay=YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    if(_showsUpdate){
+        [NSColor.controlAccentColor setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSWidth(self.bounds)-7,1,6,6)] fill];
+    }
+    if(_graphGlyph&&!self.highlighted)return;
+    if(self.highlighted||_pfHovered||_prominent){
+        [[NSColor.labelColor colorWithAlphaComponent:self.highlighted?.16:_pfHovered?.10:.055] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9 yRadius:9] fill];
+    }
+}
+@end
+
+
 @interface PFPort : NSObject
 @property NSView *wrapper;
 @property PFPlane *body;
 @property NSTextField *name;
 @property NSTextField *watts;
-@property NSImageView *icon;
-@property NSButton *button;
-@property NSTextField *tag;
+@property PFGraphGlyph *icon;
+@property PFHoverButton *button;
 @property (weak) NSView *parent;
 @property (copy) NSString *profile;
 @property PFRail rail;
@@ -499,7 +508,7 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
 - (NSDictionary *)visibleParts;
 - (void)hide;
 - (instancetype)initWithRail:(PFRail)rail parent:(NSView *)parent target:(nullable id)target action:(nullable SEL)action;
-- (void)frame:(NSRect)frame name:(NSString *)name watts:(NSString *)watts tooltip:(NSString *)hint central:(BOOL)central iconOnly:(BOOL)ic badge:(NSString *)badge;
+- (void)frame:(NSRect)frame name:(NSString *)name watts:(NSString *)watts tooltip:(NSString *)hint central:(BOOL)central iconOnly:(BOOL)ic;
 @end
 
 @implementation PFPort
@@ -522,10 +531,10 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
         _statusReadout=[PFStatusReadout new];_statusReadout.hidden=YES;[_body addSubview:_statusReadout];
     }
     if(rail==PFRailMac) { _ticker=[PFNumberView new];[_body addSubview:_ticker]; }
-    if(rail==PFRailMac) _tag=field(_body,NSZeroRect,10,NSFontWeightSemibold,NSColor.controlAccentColor,NSTextAlignmentCenter,NO);
     if(target) {
-        _button=[NSButton buttonWithTitle:@"" target:target action:action];
-        _button.bordered=NO; _button.tag=rail;
+        _button=[[PFHoverButton alloc] initWithFrame:NSZeroRect];
+        _button.target=target;_button.action=action;_button.tag=rail;
+        _button.graphGlyph=_icon;
 
     }
     return self;
@@ -537,7 +546,7 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
     _body.hidden=YES;
     _button.hidden=YES;
 }
-- (void)frame:(NSRect)frame name:(NSString *)name watts:(NSString *)watts tooltip:(NSString *)hint central:(BOOL)central iconOnly:(BOOL)ic badge:(NSString *)badge {
+- (void)frame:(NSRect)frame name:(NSString *)name watts:(NSString *)watts tooltip:(NSString *)hint central:(BOOL)central iconOnly:(BOOL)ic {
     BOOL holdingPresentation=_proportional&&_wrapper.superview&&NSHeight(_onScreenContour)>0;
     if (!_wrapper.superview) [_parent addSubview:_wrapper];
     if (_button && !_button.superview) [_parent addSubview:_button];
@@ -557,11 +566,9 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
     if(measured>w-4&&measured>0)sizeForText=MAX(7.5,sizeForText*(w-4)/measured);
     [_ticker setWatts:watts size:sizeForText dim:YES trailing:NO];
     _ticker.hidden=ic;
-    _tag.hidden=badge.length==0;
     // The Swift renderer publishes the visible frame at the same geometry
     // phase as the glass. Avoid even a transient jump to the target position.
     [self applyFrame:holdingPresentation?_onScreenContour:frame];
-    _tag.stringValue=badge;
     _wrapper.toolTip=hint; _button.toolTip=hint;
     _button.hidden=NO;
     [_button setAccessibilityLabel:hint];
@@ -576,7 +583,6 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
         _wrapper.frame=frame;
         _icon.frame=NSMakeRect(4,(h-glyph)*.5,glyph,glyph);
         _statusReadout.frame=NSMakeRect(14,0,w-16,h);
-        _tag.frame=NSZeroRect;
         _button.frame=frame;
         return;
     }
@@ -596,7 +602,6 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
             _icon.frame=NSMakeRect((w-size)*.5,(h-size)*.5,size,size);
             _watts.frame=NSZeroRect;
         }
-        _tag.frame=NSMakeRect(w-15,1,14,13);
         _button.frame=frame;
         return;
     }
@@ -605,7 +610,6 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
     _icon.frame=NSMakeRect((w-size)*.5,(h-size)*.5-(_readoutVisible?7:0),size,size);
     _watts.frame=NSMakeRect(-2,h*.5+1,w+4,17);
     _ticker.frame=_watts.frame;
-    _tag.frame=NSMakeRect(w-15,1,14,13);
     _button.frame=frame;
 }
 - (NSDictionary *)visibleParts {
@@ -623,7 +627,11 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
 @end
 
 @interface PFChart : PFPlane
+- (void)prepareDisclosureFromHeight:(CGFloat)small toHeight:(CGFloat)full opening:(BOOL)opening live:(BOOL)live;
+- (void)showDisclosure:(CGFloat)amount;
+- (void)endDisclosure;
 @property (nullable,copy) void (^selectedRail)(PFRail rail);
+@property (nullable,copy) void (^hoverGeometryChanged)(void);
 @property (copy) NSArray<NSDictionary *> *sourceAdapters;
 - (void)updateOptionalRails:(NSDictionary *)reading flow:(PFFlow)f demo:(nullable NSString *)key fresh:(BOOL)fresh;
 - (void)update:(PFFlow)f expanded:(BOOL)expanded liveGeometry:(BOOL)liveGeometry fresh:(BOOL)fresh pulse:(BOOL)pulse;
@@ -639,6 +647,8 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
 - (NSUInteger)glassBandCount;
 - (NSDictionary *)geometry;
 - (void)performRailPress:(PFRail)rail;
+- (void)markDetail:(NSInteger)rail;
+- (void)updateMacDisclosure:(BOOL)expanded;
 - (void)setPulseDisplayed:(BOOL)displayed;
 - (NSDictionary *)pulseProbe;
 @end
@@ -646,6 +656,7 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
     PFLiquidBandView *_ribbons;
     PFPlane *_ports;
     NSMutableDictionary<NSNumber *,PFPort *> *_facets;
+    NSMutableDictionary<NSString *,PFHoverButton *> *_labelButtons;
     PFPlane *_standby;
     NSMutableArray<PFPort *> *_standbyPorts;
     NSMutableArray<NSTextField *> *_standbyLabels;
@@ -654,9 +665,11 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
     NSImage *_adapterPlug,*_adapterSummary;
     NSUInteger _adapterGlyphChanges;
     NSSize _lastChartSize;
+    CGFloat _measuringHeight;
     double _tierBelowSince;
     double _liveReference;
     PFFlow _lastFlow;
+    BOOL _lastPulseEligible;
     BOOL _usbShown,_wifiShown,_settledOptionalSource;
     NSArray *_optionalSource;
     NSString *_optionalDemo;
@@ -670,7 +683,7 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
     _ports=[[PFPlane alloc] initWithFrame:self.bounds];
     _ports.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     [self addSubview:_ports];
-    _facets=[NSMutableDictionary new];
+    _facets=[NSMutableDictionary new];_labelButtons=[NSMutableDictionary new];
     _adapterPlug=verticalPlug(YES,18);
     _adapterSummary=[NSImage imageWithSystemSymbolName:@"sum" accessibilityDescription:PFL(@"总输入（端口未确认）")];
     _standby=[[PFPassThroughPlane alloc] initWithFrame:self.bounds];
@@ -690,6 +703,14 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
     __weak typeof(self) weakSelf=self;
     _ribbons.didMoveNodes=^(NSDictionary<NSString *,NSArray<NSNumber *> *> *boxes){
         PFChart *chart=weakSelf;if(!chart)return;
+        // Follow the rendered text, including its displacement on thin ribbons.
+        for(NSString *key in chart->_labelButtons){
+            PFHoverButton *button=chart->_labelButtons[key];
+            NSArray *rect=boxes[key];
+            button.hidden=rect.count!=4;
+            if(!button.hidden)button.frame=NSMakeRect([rect[0] doubleValue],[rect[1] doubleValue],
+                [rect[2] doubleValue],[rect[3] doubleValue]);
+        }
         for(NSString *key in chart->_livePorts){
             NSArray<NSNumber *> *b=boxes[key];
             PFPort *port=chart->_livePorts[key];
@@ -699,8 +720,53 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
             port.wrapper.hidden=!shown;port.button.hidden=!shown;
             if(shown)[port applyFrame:NSMakeRect(b[0].doubleValue,b[1].doubleValue,b[2].doubleValue,b[3].doubleValue)];
         }
+        if(chart.hoverGeometryChanged)chart.hoverGeometryChanged();
     };
     return self;
+}
+- (void)prepareDisclosureFromHeight:(CGFloat)small toHeight:(CGFloat)full opening:(BOOL)opening live:(BOOL)live {
+    // Run the existing geometry solver just twice, without publishing or
+    // advancing the power sampler. Both layouts share the current pulse source.
+    _measuringHeight=small;
+    [self update:_lastFlow expanded:NO liveGeometry:live fresh:NO pulse:_lastPulseEligible];
+    NSArray *compact=_bands,*nodes=_glassNodes;
+    _measuringHeight=full;
+    [self update:_lastFlow expanded:YES liveGeometry:live fresh:NO pulse:_lastPulseEligible];
+    _measuringHeight=0;
+    [_ribbons prepareCompact:compact nodes:nodes height:small expanded:_bands nodes:_glassNodes height:full opening:opening];
+}
+- (void)showDisclosure:(CGFloat)amount {
+    [_ribbons showDisclosure:amount];
+    CGFloat opacity=[PFLiquidBandView easedGeometry:(amount-.28)/.42];
+    for(PFPort *port in _facets.allValues){
+        if(port.rail==PFRailMac||port.rail==PFRailCharge||port.rail==PFRailAdapter||port.rail==PFRailBattery)continue;
+        port.wrapper.alphaValue=opacity;
+        port.button.enabled=opacity>=.8;
+    }
+}
+- (void)endDisclosure {
+    [_ribbons endDisclosure];
+    for(PFPort *port in _facets.allValues){
+        port.wrapper.alphaValue=1;port.button.enabled=YES;
+    }
+}
+- (void)updateMacDisclosure:(BOOL)expanded {
+    PFPort *mac=_facets[@(PFRailMac)];
+    NSString *reading=PFLFormat(@"%@：%@",railTitle(PFRailMac,_lastFlow.hasBattery),mac.watts.stringValue);
+    NSString *hint=[reading stringByAppendingString:expanded?PFL(@"；点按收起功率去向"):PFL(@"；点按展开功率去向")];
+    mac.wrapper.toolTip=mac.button.toolTip=hint;
+    [mac.button setAccessibilityLabel:hint];
+    [mac.button setAccessibilityExpanded:expanded];
+    for(PFHoverButton *button in _labelButtons.allValues)
+        if(button.tag==PFRailMac)button.toolTip=hint;
+}
+- (void)markDetail:(NSInteger)rail {
+    for(PFPort *port in _facets.allValues){
+        if(port.rail==PFRailMac)continue;
+        NSInteger represented=port.rail==PFRailCharge?PFRailBattery:port.rail;
+        port.button.prominent=represented==rail;
+        [port.button setAccessibilityExpanded:represented==rail];
+    }
 }
 - (void)performRailPress:(PFRail)rail { [_facets[@(rail)].button performClick:nil]; }
 - (void)pickRail:(NSButton *)sender { if(_selectedRail) _selectedRail((PFRail)sender.tag); }
@@ -741,16 +807,13 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
         @"dotted":@(dotted),@"showLabel":@(!dotted||stack==1),@"labelY":@((a.y+b.y)*.5),@"stack":@(stack),
         @"color":@[@(r),@(g),@(z)]} mutableCopy]];
 }
-- (void)port:(PFRail)r frame:(NSRect)frame value:(double)value f:(PFFlow)f iconOnly:(BOOL)ic badge:(NSString *)badge expanded:(BOOL)expanded {
+- (void)port:(PFRail)r frame:(NSRect)frame value:(double)value f:(PFFlow)f iconOnly:(BOOL)ic {
     NSString *name=railTitle(r,f.hasBattery), *w=r==PFRailMac?PFCenterWatts(value):PFWatts(value);
     if(r==PFRailChip) w=PFChipWatts(f);
     NSString *hint=PFLFormat(@"%@：%@",name,w);
-    if(r==PFRailMac)hint=[hint stringByAppendingString:expanded?PFL(@"；点按收起功率去向"):PFL(@"；点按展开功率去向")];
-    if(r==PFRailChip||r==PFRailOther||r==PFRailAdapter||r==PFRailBattery||r==PFRailCharge||r==PFRailDisplay||r==PFRailUSB||r==PFRailWiFi)hint=[hint stringByAppendingString:PFL(@"；点按在图下展开明细")];
+    if(r!=PFRailMac)hint=[hint stringByAppendingString:PFL(@"；点按在图下展开明细")];
     PFPort *card=_facets[@(r)];
-    [card frame:frame name:name watts:w tooltip:hint central:r==PFRailMac iconOnly:ic badge:badge?:@"" ];
-
-
+    [card frame:frame name:name watts:w tooltip:hint central:r==PFRailMac iconOnly:ic];
 }
 - (NSDictionary *)geometry {
     NSMutableDictionary *nodes=[NSMutableDictionary new];
@@ -761,7 +824,7 @@ static const CGFloat PFDetailHeader=32, PFDetailTail=11, PFDetailMinViewport=36;
         nodes[railName(k.unsignedIntegerValue,_lastFlow.hasBattery)]=@{
           @"box":@[@(r.origin.x),@(r.origin.y),@(r.size.width),@(r.size.height)],
           @"readout":port.staticStatus?:(port.readoutVisible?port.watts.stringValue:@""),
-          @"readoutBelowIcon":@(port.readoutVisible),@"badge":port.tag.hidden?@"":port.tag.stringValue?:@""};
+          @"readoutBelowIcon":@(port.readoutVisible)};
     }
     return @{@"nodes":nodes,@"ribbons":_bands?:@[],@"glassNodes":_glassNodes?:@[]};
 }
@@ -850,9 +913,10 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
     _wifiShown=PFOptionalShare(_wifiShown,f.wifi,f.system);
 }
 - (void)update:(PFFlow)f expanded:(BOOL)expanded liveGeometry:(BOOL)liveGeometry fresh:(BOOL)fresh pulse:(BOOL)pulse {
-    CGFloat height=NSHeight(self.bounds), width=NSWidth(self.bounds);
+    CGFloat height=_measuringHeight?:NSHeight(self.bounds), width=NSWidth(self.bounds);
     if (height<1||width<220)return;
     _lastFlow=f;
+    _lastPulseEligible=pulse;
     for(NSUInteger i=0;i<_standbyPorts.count;i++){[_standbyPorts[i] hide]; _standbyLabels[i].hidden=YES;}
     NSMutableArray *spares=[NSMutableArray new];
     NSDictionary *elected=nil;
@@ -871,7 +935,7 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
         NSString *name=PFLFormat(@"电源 %@",slotText(row));
         NSString *title=[NSString stringWithFormat:@"%@ · %@ %@",name,isfinite(cap)?[PFDecimal(cap,0) stringByAppendingString:@" W"]:@"—",state];
         NSString *hint=[NSString stringWithFormat:PFL(@"%@：%@；%@；上限不是实际瓦数。"),name,portTitle(row),state];
-        [_standbyPorts[i] frame:NSMakeRect(ChartEdgeInset,2+i*20,38,15) name:name watts:@"" tooltip:hint central:NO iconOnly:YES badge:@""];
+        [_standbyPorts[i] frame:NSMakeRect(ChartEdgeInset,2+i*20,38,15) name:name watts:@"" tooltip:hint central:NO iconOnly:YES];
         NSTextField *label=_standbyLabels[i];
         label.frame=NSMakeRect(43,2+i*20,MIN(181,width-46),15); label.hidden=NO; label.stringValue=title; label.toolTip=hint;
     }
@@ -1119,12 +1183,12 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
     if(f.showsBattery) {
         [visible addObject:@(PFRailBattery)];
         [self port:PFRailBattery frame:NSMakeRect(ChartEdgeInset,battY-battH*.5,leftW,battH)
-         value:isfinite(f.battery)?draw:NAN f:f iconOnly:YES badge:nil expanded:expanded];
+         value:isfinite(f.battery)?draw:NAN f:f iconOnly:YES];
     }
     if(f.showsAdapter&&(!aggregate||f.adapter>.009||!isfinite(f.adapter))) {
         [visible addObject:@(PFRailAdapter)];
         [self port:PFRailAdapter frame:NSMakeRect(ChartEdgeInset,adapterY-adapterH*.5,leftW,adapterH)
-         value:f.adapter f:f iconOnly:YES badge:nil expanded:expanded];
+         value:f.adapter f:f iconOnly:YES];
         PFPort *tot=_facets[@(PFRailAdapter)];
         NSImage *symbol=aggregate?_adapterSummary:_adapterPlug;
         if(tot.icon.image!=symbol){tot.icon.image=symbol;_adapterGlyphChanges++;}
@@ -1141,11 +1205,10 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
     if(f.showsCharge) {
         [visible addObject:@(PFRailCharge)];
         [self port:PFRailCharge frame:NSMakeRect(centerX,chargeY-chargeH*.5,centerW,chargeH)
-         value:charge>0?charge:NAN f:f iconOnly:YES badge:nil expanded:expanded];
+         value:charge>0?charge:NAN f:f iconOnly:YES];
     }
-    NSString *badge=!expanded&&outputs.count&&!fixedChargingShell?PFDecimal(outputs.count,0):nil;
     [self port:PFRailMac frame:NSMakeRect(centerX,macY-macH*.5,centerW,macH)
-          value:f.system f:f iconOnly:NO badge:badge expanded:expanded];
+          value:f.system f:f iconOnly:NO];
     NSColor *neutral=NSColor.grayColor;
     // One mismatched budget never erases otherwise valid inputs. Show a separate
     // ledger discrepancy rather than a fictitious source, and dash unverified paths.
@@ -1158,6 +1221,7 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
     if(f.showsBattery&&draw>.009) {
         [self band:routes key:@"电池→Mac" start:CGPointMake(source,battY) end:CGPointMake(sink,topIn+batteryWidth*.5)
             watts:draw scale:inputScale color:neutral dotted:f.sourceTransition stack:0];
+        routes.lastObject[@"detailRail"]=@(PFRailBattery);
         BOOL routeOK=pulse&&!f.sourceTransition&&isfinite(f.battery)&&f.battery<-.009&&
             (f.mode==PFDischarging||f.mode==PFHybrid||f.mode==PFBatteryExternalUnknown);
         routes.lastObject[@"pulseEligible"]=@(routeOK);
@@ -1169,6 +1233,7 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
     if(f.showsAdapter&&adapterSystem>.009) {
         [self band:routes key:@"适配器→Mac" start:CGPointMake(source,adapterY-chargeWidth*.5) end:CGPointMake(sink,topIn+batteryWidth+macInputWidth*.5)
             watts:fixedChargingShell?system:adapterSystem scale:inputScale color:neutral dotted:NO stack:0];
+        routes.lastObject[@"detailRail"]=@(fixedChargingShell?PFRailMac:PFRailAdapter);
         if(aggregate)routes.lastObject[@"label"]=PFLFormat(@"合计 %@",PFRibbonWatts(fixedChargingShell?system:adapterSystem));
         // No animated attribution on a multi-port aggregate whose active input is unconfirmed.
         BOOL routeOK=pulse&&!aggregate&&!f.sourceTransition&&isfinite(f.adapter)&&adapterSystem>.009;
@@ -1180,6 +1245,7 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
     } else if(f.showsAdapter&&(!isfinite(f.adapter)||(f.adapter>.009&&(!isfinite(adapterSystem)||f.sourceTransition)))) {
         [self band:routes key:@"输入待确认" start:CGPointMake(source,adapterY) end:CGPointMake(sink,macY)
             watts:0 scale:scale color:neutral dotted:YES stack:0];
+        routes.lastObject[@"detailRail"]=@(PFRailAdapter);
         routes.lastObject[@"showLabel"]=@YES;
         routes.lastObject[@"label"]=f.sourceTransition?PFL(@"输入待确认"):!isfinite(f.adapter)?PFL(@"外接输入未读取"):PFL(@"分流待确认");
     }
@@ -1189,6 +1255,7 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
         double branchOffset=isfinite(adapterSystem)?macInputWidth*.5:4;
         [self band:routes key:known?@"适配器→电池":@"适配器→电池（功率待定）" start:CGPointMake(source,adapterY+branchOffset)
             end:CGPointMake(sink,chargeY) watts:known?charge:NAN scale:scale color:NSColor.systemGreenColor dotted:!known stack:0];
+        routes.lastObject[@"detailRail"]=@(PFRailCharge);
         if(!known&&measured){
             routes.lastObject[@"showLabel"]=@YES;
             routes.lastObject[@"label"]=PFRibbonWatts(charge);
@@ -1209,6 +1276,17 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
                 route[@"width"]=@([key isEqual:@"适配器→Mac"]?macInputWidth:chargeWidth);
                 route[@"unclampedWidth"]=@YES;
             }
+        }
+    }
+    // A hidden column is still electrically connected. Use the same test for
+    // both layouts so a real loss of power still retires the route immediately.
+    NSMutableArray<NSString *> *poweredLoads=[NSMutableArray array];
+    if(pulse&&confirmedSource&&isfinite(f.system)&&f.system>0){
+        for(NSDictionary *o in outputs){
+            PFRail rail=[o[@"rail"] unsignedIntegerValue];
+            double watts=PFValue(o,@"watts");
+            if(isfinite(watts)&&watts>.009&&(rail!=PFRailChip||f.chipComplete)
+               &&(rail!=PFRailOther||f.splitBalanced))[poweredLoads addObject:o[@"key"]];
         }
     }
     if(expanded&&outputs.count) {
@@ -1247,11 +1325,12 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
             BOOL staticCard=r==PFRailDisplay&&staticScreen;
             _facets[@(r)].staticStatus=staticCard?(isfinite(v)?PFCenterWatts(0):@"—"):nil;
             [self port:r frame:NSMakeRect(rightX,y-contourH*.5,rightW,contourH)
-              value:v f:f iconOnly:YES badge:nil expanded:YES];
+              value:v f:f iconOnly:YES];
             if(staticCard){row+=bar+outputGap;continue;}
             [self band:routes key:o[@"key"] start:CGPointMake(macOut,top+thickness*.5)
              end:CGPointMake(destination,y) watts:v scale:outgoingScale color:r==PFRailChip?neutral:railColor(r)
              dotted:!isfinite(v)||!isfinite(f.system)||(!f.screenshotReplay&&f.system<=0)||v==0||(r==PFRailChip&&!f.chipComplete) stack:1];
+            routes.lastObject[@"detailRail"]=@(r);
             if(!f.screenshotReplay && ![routes.lastObject[@"dotted"] boolValue]){
                 routes.lastObject[@"sharedOutletAllowed"]=@YES;
             }
@@ -1260,8 +1339,7 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
                 routes.lastObject[@"unclampedWidth"]=@YES;
             }
             if (isfinite(v)) routes.lastObject[@"label"]=r==PFRailChip&&!f.chipComplete?PFChipWatts(f):PFRibbonWatts(v);
-            routes.lastObject[@"pulseEligible"]=@(pulse&&confirmedSource&&isfinite(v)&&v>.009&&
-                ![routes.lastObject[@"dotted"] boolValue]&&(r!=PFRailOther||f.splitBalanced));
+            routes.lastObject[@"pulseEligible"]=@([poweredLoads containsObject:o[@"key"]]);
             routes.lastObject[@"pulseRoute"]=r==PFRailOther?@"balance":@"load";
             routes.lastObject[@"pulseSink"]=railName(r,f.hasBattery);
             top+=thickness; row+=bar+outputGap;
@@ -1299,19 +1377,53 @@ static BOOL PFOptionalShare(BOOL wasVisible,double watts,double total){
         NSString *k=[NSString stringWithFormat:@"电源 %@",spares[i][@"slot"]];
         [contours addObject:[_standbyPorts[i] glassDescriptor:k]];ports[k]=_standbyPorts[i];
     }
+    for(NSDictionary *route in routes){
+        if(![route[@"showLabel"] boolValue])continue;
+        NSString *key=[@"band/" stringByAppendingString:route[@"key"]];
+        PFHoverButton *button=_labelButtons[key];
+        if(!button){
+            button=[[PFHoverButton alloc] initWithFrame:NSZeroRect];button.hidden=YES;
+            button.target=self;button.action=@selector(pickRail:);
+            // Each physical node already exposes this action to VoiceOver.
+            [button setAccessibilityElement:NO];[_ports addSubview:button];_labelButtons[key]=button;
+        }
+        button.tag=[route[@"detailRail"] integerValue];
+        button.toolTip=_facets[@(button.tag)].button.toolTip;
+    }
     _glassNodes=contours;
     _livePorts=ports;_bands=routes;
+    if(_measuringHeight>0)return;
     BOOL animated=liveGeometry&&fresh&&!f.sourceTransition&&NSEqualSizes(_lastChartSize,self.bounds.size);
     _lastChartSize=self.bounds.size;
-    [_ribbons setStreams:_bands nodes:_glassNodes animated:animated];
+    [_ribbons setStreams:_bands nodes:_glassNodes foldedLoads:expanded?@[]:poweredLoads animated:animated];
     [self setAccessibilityLabel:[NSString stringWithFormat:PFL(@"%@；整机 %@；芯片 %@；内屏 %@；外供 %@"),PFModeLabel(f.mode),
                                  PFWatts(f.system),PFChipWatts(f),PFWatts(f.display),PFWatts(f.usb)]];
 }
 
 @end
-@interface PFPanel () 
+typedef NS_ENUM(NSInteger, PFOptionsPage) {
+    PFMenuSettings, PFMenuLanguage, PFMenuExamples
+};
+
+// A real button owns each hit area and its VoiceOver label. The icon and
+// trailing value are decorative, including when buttons are reused across pages.
+@interface PFOptionButton : PFHoverButton
+@property (copy) NSString *actionKey;
+@property PFDetailCell *label,*value;
+@property NSImageView *icon,*mark;
 @end
-static const PFRail PFPanelSectionRails[] = {PFRailAdapter,PFRailBattery,PFRailChip,PFRailOther};
+@implementation PFOptionButton
+- (instancetype)initWithFrame:(NSRect)frame {
+    if(!(self=[super initWithFrame:frame]))return nil;
+    _label=[PFDetailCell new];_label.decorative=YES;[self addSubview:_label];
+    _value=[PFDetailCell new];_value.decorative=YES;[self addSubview:_value];
+    _icon=sym(self,NSZeroRect,@"gearshape",@"",12,NSColor.labelColor);
+    _mark=sym(self,NSZeroRect,@"chevron.right",@"",10,NSColor.secondaryLabelColor);
+    return self;
+}
+@end
+
+static const PFRail PFSummaryRails[]={PFRailAdapter,PFRailBattery,PFRailOther};
 static const NSInteger PFNoInline=-1, PFOptionsInline=-2;
 
 @interface PFPanel ()
@@ -1319,21 +1431,32 @@ static const NSInteger PFNoInline=-1, PFOptionsInline=-2;
 - (void)toggleRail:(PFRail)rail;
 - (void)openRail:(NSInteger)rail;
 - (void)updateInline;
-- (CGFloat)layoutDetailRows:(NSArray *)rows options:(BOOL)options width:(CGFloat)docW trailingInset:(CGFloat)tail;
+- (CGFloat)layoutDetailRows:(NSArray<PFDetailItem *> *)rows width:(CGFloat)docW trailingInset:(CGFloat)tail;
 - (void)applyInlineHeight:(CGFloat)height;
 - (void)requestPanelHeight;
 @end
 
 @implementation PFPanel {
     NSView *_summary,*_inlineCard;
-    NSMutableArray<NSButton *> *_optionButtons;
-    NSButton *_actions;
+    NSMutableArray<PFOptionButton *> *_optionButtons;
+    PFOptionsPage _page;
+    PFUpdateStatus _updateStatus;
+    NSString *_updateVersion;
+    NSButton *_back,*_closeDetail;
+    NSBox *_headerRule;
+    NSMutableArray<PFShareTrack *> *_tracks;
+    NSSwitch *_loginSwitch;
+    PFHoverButton *_actions,*_disclosure,*_powerButton;
+    __weak PFHoverButton *_hoverTarget;
+    NSImageView *_disclosureGlyph,*_powerGlyph;
+    NSString *_powerSymbol;
+    NSBox *_summaryRule;
+    NSMutableArray<PFHoverButton *> *_summaryButtons;
     NSImageView *_actionGlyph,*_detailIcon;
     PFChart *_chart;
-    PFMeter *_meter;
+    NSTextField *_level;
     NSTextField *_modeText,*_badge,*_note,*_inlineValue;
-    PFDetailCell *_inlineTitle,*_inlineSubtitle;
-    PFNumberView *_inlineTicker;
+    PFDetailCell *_inlineTitle;
     NSMutableArray<PFNumberView *> *_summaryTickers;
     NSMutableArray<PFDetailCell *> *_headings;
     NSMutableArray<NSTextField *> *_values;
@@ -1343,13 +1466,17 @@ static const NSInteger PFNoInline=-1, PFOptionsInline=-2;
     NSArray<NSDictionary *> *_inlineAlignment;
     NSDictionary *_reading;
     PFFlow _flow;
-    NSInteger _numberContextRevision,_detailNumberSession;
+    NSInteger _numberContextRevision;
     NSArray *_numberContext;
-    NSString *_numberDecimal;
-    NSInteger _numberPresentation;
     BOOL _readoutsRolling;
     NSString *_demo;
-    BOOL _paused,_expanded,_showExamples,_showLanguage,_revealScroller;
+    BOOL _expanded,_revealScroller,_includeExamples;
+    BOOL _disclosing;
+    id _disclosureClock;
+    double _disclosureStart,_startPhase;
+    CGFloat _disclosureAmount;
+    CGFloat _smallHeight,_fullHeight;
+    NSDictionary *_pendingReading;
     NSInteger _activeRail;
     CGFloat _requestedHeight,_detailCap,_detailNatural;
     NSString *_flash;
@@ -1361,29 +1488,35 @@ static const NSInteger PFNoInline=-1, PFOptionsInline=-2;
     if(!(self=[super initWithFrame:frame]))return nil;
     _reading=@{};_activeRail=PFNoInline;_expanded=YES;
     _optionButtons=[NSMutableArray new];
-    _meter=[[PFMeter alloc] initWithFrame:NSZeroRect];[self addSubview:_meter];
-    [_meter setAccessibilityLabel:PFL(@"电池电量")];
-    _modeText=field(self,NSZeroRect,10,NSFontWeightMedium,NSColor.labelColor,NSTextAlignmentLeft,NO);
-    _badge=field(self,NSZeroRect,10,NSFontWeightMedium,NSColor.labelColor,NSTextAlignmentRight,NO);
+    _powerGlyph=sym(self,NSZeroRect,@"battery.75",@"",15,NSColor.labelColor);
+    _level=field(self,NSZeroRect,14,NSFontWeightSemibold,NSColor.labelColor,NSTextAlignmentLeft,YES);
+    _modeText=field(self,NSZeroRect,12,NSFontWeightMedium,NSColor.secondaryLabelColor,NSTextAlignmentLeft,NO);
+    _badge=field(self,NSZeroRect,10.5,NSFontWeightMedium,NSColor.labelColor,NSTextAlignmentLeft,NO);
+    [_level setAccessibilityElement:NO];[_modeText setAccessibilityElement:NO];
+    _actionGlyph=sym(self,NSZeroRect,@"gearshape",@"",16,NSColor.labelColor);
+    _disclosureGlyph=sym(self,NSZeroRect,@"chevron.down",@"",12,NSColor.labelColor);
+    _powerButton=[[PFHoverButton alloc] initWithFrame:NSZeroRect];
+    _powerButton.target=self;_powerButton.action=@selector(openSummary:);[self addSubview:_powerButton];
+    _disclosure=[[PFHoverButton alloc] initWithFrame:NSZeroRect];
+    _disclosure.target=self;_disclosure.action=@selector(toggleDestinations:);[self addSubview:_disclosure];
+    _actions=[[PFHoverButton alloc] initWithFrame:NSZeroRect];
+    _actions.target=self;_actions.action=@selector(toggleOptions:);[self addSubview:_actions];
     _chart=[[PFChart alloc] initWithFrame:NSZeroRect];[self addSubview:_chart];
     __weak typeof(self) weakSelf=self;
+    _chart.hoverGeometryChanged=^{[weakSelf syncHover];};
     _chart.selectedRail=^(PFRail rail) {
-        PFPanel *p=weakSelf;
-        if(rail==PFRailMac){p.expanded=!p.expanded;if(p.expansionChanged)p.expansionChanged(p.expanded);return;}
-        [p toggleRail:rail==PFRailCharge ? PFRailBattery:rail];
+        [weakSelf toggleRail:rail==PFRailCharge ? PFRailBattery:rail];
     };
-    _note=field(self,NSZeroRect,10,NSFontWeightRegular,NSColor.labelColor,NSTextAlignmentLeft,NO);
-    _note.maximumNumberOfLines=2;_note.lineBreakMode=NSLineBreakByWordWrapping;
+    _note=field(self,NSZeroRect,10.5,NSFontWeightRegular,NSColor.secondaryLabelColor,NSTextAlignmentLeft,NO);
+    _note.maximumNumberOfLines=0;_note.lineBreakMode=NSLineBreakByWordWrapping;
 
-    PFPlane *summaryBody=[PFPlane new];
-    _summary=glass(NSZeroRect,summaryBody,PFSpecRadius,nil,NO,NO);[self addSubview:_summary];
-    [_summary setAccessibilityElement:YES];[_summary setAccessibilityRole:NSAccessibilityGroupRole];
-    // A lone low-emphasis affordance beside the existing readouts; no extra header or row.
-    _actionGlyph=sym(summaryBody,NSZeroRect,@"ellipsis",@"",13,NSColor.labelColor);[_actionGlyph setAccessibilityElement:NO];
-    _actions=[NSButton buttonWithTitle:@"" target:self action:@selector(toggleOptions:)];_actions.bordered=NO;
-    _actions.toolTip=PFL(@"在功率图下展开选项");[_actions setAccessibilityLabel:PFL(@"更多选项")];[self addSubview:_actions];
-    _headings=[NSMutableArray new];_values=[NSMutableArray new];_summaryTickers=[NSMutableArray new];
+    PFPlane *summaryBody=[PFPlane new];_summary=summaryBody;[self addSubview:summaryBody];
+    _summaryRule=[NSBox new];_summaryRule.boxType=NSBoxSeparator;[self addSubview:_summaryRule];
+    _summaryButtons=[NSMutableArray new];_headings=[NSMutableArray new];_values=[NSMutableArray new];_summaryTickers=[NSMutableArray new];
     for(NSUInteger i=0;i<3;i++){
+        PFHoverButton *shortcut=[[PFHoverButton alloc] initWithFrame:NSZeroRect];
+        shortcut.target=self;shortcut.action=@selector(openSummary:);shortcut.tag=PFSummaryRails[i];
+        [_summaryButtons addObject:shortcut];[self addSubview:shortcut];
         PFDetailCell *heading=[PFDetailCell new];heading.decorative=YES;[summaryBody addSubview:heading];[_headings addObject:heading];
         [_values addObject:field(summaryBody,NSZeroRect,11.2,NSFontWeightSemibold,NSColor.labelColor,NSTextAlignmentCenter,NO)];
         _values.lastObject.hidden=YES;
@@ -1396,10 +1529,16 @@ static const NSInteger PFNoInline=-1, PFOptionsInline=-2;
     _inlineCard=glass(NSZeroRect,inlineBody,PFSpecRadius,nil,NO,NO);[self addSubview:_inlineCard];
     _inlineTitle=[PFDetailCell new];_inlineTitle.semanticHeading=YES;[inlineBody addSubview:_inlineTitle];
     _detailIcon=sym(inlineBody,NSZeroRect,@"list.bullet",@"",12,NSColor.labelColor);[_detailIcon setAccessibilityElement:NO];
-    _inlineValue=field(inlineBody,NSZeroRect,10.1,NSFontWeightMedium,NSColor.secondaryLabelColor,NSTextAlignmentRight,NO);
+    _inlineValue=field(inlineBody,NSZeroRect,13,NSFontWeightSemibold,NSColor.labelColor,NSTextAlignmentRight,YES);
     _inlineValue.hidden=YES;
-    _inlineSubtitle=[PFDetailCell new];[inlineBody addSubview:_inlineSubtitle];
-    _inlineTicker=[PFNumberView new];[inlineBody addSubview:_inlineTicker];
+    _back=[[PFHoverButton alloc] initWithFrame:NSZeroRect];_back.target=self;_back.action=@selector(goBack:);
+    _back.bordered=NO;_back.hidden=YES;[inlineBody addSubview:_back];
+    _closeDetail=[NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:nil]
+        target:self action:@selector(closeDetail:)];
+    _closeDetail.bordered=NO;_closeDetail.contentTintColor=NSColor.secondaryLabelColor;
+    _closeDetail.hidden=YES;[inlineBody addSubview:_closeDetail];
+    _headerRule=[NSBox new];_headerRule.boxType=NSBoxSeparator;[inlineBody addSubview:_headerRule];
+    _tracks=[NSMutableArray new];
     _scroll=[[NSScrollView alloc] initWithFrame:NSZeroRect];
     _scroll.hasVerticalScroller=YES;_scroll.hasHorizontalScroller=NO;_scroll.autohidesScrollers=YES;
     _scroll.scrollerStyle=NSScroller.preferredScrollerStyle;_scroll.drawsBackground=NO;_scroll.borderType=NSNoBorder;
@@ -1408,60 +1547,260 @@ static const NSInteger PFNoInline=-1, PFOptionsInline=-2;
     _scroll.automaticallyAdjustsContentInsets=NO;_scroll.contentInsets=NSEdgeInsetsMake(0,0,0,0);
     [inlineBody addSubview:_scroll];
     _document=[PFDetailDocument new];_scroll.documentView=_document;
+    _loginSwitch=[NSSwitch new];_loginSwitch.controlSize=NSControlSizeSmall;
+    _loginSwitch.target=self;_loginSwitch.action=@selector(changeLogin:);_loginSwitch.hidden=YES;
+    [_document addSubview:_loginSwitch];
     _rowLabels=[NSMutableArray new];_rowValues=[NSMutableArray new];_rowShares=[NSMutableArray new];
-    [self setReading:@{} demoKey:nil paused:NO];
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingInVisibleRect|NSTrackingActiveAlways
+        owner:self userInfo:nil]];
+    _scroll.contentView.postsBoundsChangedNotifications=YES;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(hoverScrollChanged:)
+        name:NSViewBoundsDidChangeNotification object:_scroll.contentView];
+    [self setReading:@{} demoKey:nil];
     return self;
 }
 
-- (void)layoutPanel {
-    CGFloat width=NSWidth(self.bounds)>0?NSWidth(self.bounds):PFPanelWidth;
-    CGFloat content=width-2*ContentInset;
-    _meter.frame=NSMakeRect(ContentInset,8,content,21);
-    CGFloat badgeW=MIN(floor(content*.46),MAX(48,ceil([_badge.stringValue sizeWithAttributes:@{NSFontAttributeName:_badge.font}].width)+6));
-    _modeText.frame=NSMakeRect(ContentInset,32,content-badgeW-9,15);
-    _badge.frame=NSMakeRect(ContentInset+content-badgeW,32,badgeW,15);
+// Moving controls can miss individual exit events. Keep one hover owner
+// for the panel and resolve it from the current hit map, even during reflow.
+- (void)setHoverTarget:(PFHoverButton *)target {
+    if(_hoverTarget==target)return;
+    _hoverTarget.pfHovered=NO;
+    _hoverTarget=target;
+    target.pfHovered=YES;
+}
+- (void)updateHoverAtPoint:(NSPoint)point {
+    NSView *hit=NSPointInRect(point,self.visibleRect)?[self hitTest:[self convertPoint:point toView:self.superview]]:nil;
+    PFHoverButton *target=[hit isKindOfClass:PFHoverButton.class]?(PFHoverButton *)hit:nil;
+    [self setHoverTarget:target.enabled?target:nil];
+}
+- (void)syncHover {
+    if(!self.window.visible||self.isHiddenOrHasHiddenAncestor){[self setHoverTarget:nil];return;}
+    [self updateHoverAtPoint:[self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil]];
+}
+- (void)mouseEntered:(NSEvent *)event {(void)event;[self syncHover];}
+- (void)mouseMoved:(NSEvent *)event {(void)event;[self syncHover];}
+- (void)mouseExited:(NSEvent *)event {(void)event;[self setHoverTarget:nil];}
+- (void)hoverScrollChanged:(NSNotification *)note {(void)note;[self syncHover];}
+
+- (CGFloat)inlineHeaderHeight {
+    return _activeRail>=0?38:_page==PFMenuSettings?0:PFDetailHeader;
+}
+// macOS uses one status line. Only exceptional states (e.g. warm-up or sample
+// data) need a second line, inside the same height as the live header.
+static NSString *PFBatterySymbol(PFFlow f){
+    if(!f.hasBattery)return @"powerplug.fill";
+    if(!isfinite(f.percent)&&!f.showsCharge)return @"battery.0";
+    if(f.showsCharge&&!f.sourceTransition)return @"battery.100.bolt";
+    return f.percent>=90?@"battery.100":f.percent>=63?@"battery.75":
+        f.percent>=38?@"battery.50":f.percent>=13?@"battery.25":@"battery.0";
+}
+static NSString *PFHeaderMode(PFFlow f) {
+    switch(f.mode){
+        case PFIdle:return PFL(@"已接通电源");
+        case PFHybrid:return PFL(@"混合供电");
+        case PFACOnly:return PFL(@"交流电源");
+        case PFBatteryExternalUnknown:return PFL(@"电池供电");
+        default:return PFCompactModeLabel(f.mode);
+    }
+}
+- (void)updatePowerHeader {
+    PFFlow f=_flow;
+    BOOL desktop=f.presenceKnown&&!f.hasBattery;
+    NSString *symbol=PFBatterySymbol(f);
+    if(![_powerSymbol isEqual:symbol]){
+        _powerSymbol=symbol;
+        _powerGlyph.image=[[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]
+            imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightMedium]];
+    }
+    _level.stringValue=desktop?@"":PFPercent(f.percent,0);
+    _level.hidden=desktop;
+    _modeText.stringValue=PFHeaderMode(f);
+    NSString *mode=PFModeLabel(f.mode);
+    if(_chart.sourceAdapters.count>1)mode=PFLFormat(@"%@ · %@ 路电源",mode,PFDecimal(_chart.sourceAdapters.count,0));
+    _modeText.toolTip=mode;
+    _powerButton.tag=desktop?PFRailAdapter:PFRailBattery;
+    [_powerButton setAccessibilityLabel:desktop?PFL(@"外接电源"):PFL(@"电池电量")];
+    [_powerButton setAccessibilityValue:desktop?PFWatts(f.adapter):[NSString stringWithFormat:@"%@ · %@",_level.stringValue,mode]];
+    _powerButton.toolTip=mode;
+    [self updateGear];
+}
+- (void)updateGear {
+    _actions.toolTip=_actions.showsUpdate?PFLFormat(@"设置 · 有新版本 %@",_updateVersion):PFL(@"设置");
+    [_actions setAccessibilityLabel:_actions.toolTip];
+}
+- (void)setUpdateStatus:(PFUpdateStatus)status version:(NSString *)version {
+    _updateStatus=status;
+    _updateVersion=[version copy];
+    _actions.showsUpdate=status==PFUpdateAvailable||status==PFUpdateDownloadFailed||status==PFUpdateReady;
+    _actions.needsDisplay=YES;
+    [self updateGear];
+    if(_activeRail==PFOptionsInline&&_page==PFMenuSettings)[self updateInline];
+}
+- (NSString *)updateTitle {
+    switch(_updateStatus){
+        case PFUpdateIdle:return PFL(@"检查更新");
+        case PFUpdateChecking:return PFL(@"正在检查更新…");
+        case PFUpdateCurrent:return PFL(@"已是最新版本");
+        case PFUpdateFailed:return PFL(@"检查失败，点按重试");
+        case PFUpdateAvailable:return PFL(@"下载新版");
+        case PFUpdateDownloading:return PFL(@"正在下载并验证…");
+        case PFUpdateDownloadFailed:return PFL(@"下载或验证失败，点按重试");
+        case PFUpdateReady:return PFL(@"在访达中显示新版");
+    }
+}
+- (void)updateDisclosureControl {
+    _disclosure.toolTip=_expanded?PFL(@"收起功率去向"):PFL(@"展开功率去向");
+    [_disclosure setAccessibilityLabel:_disclosure.toolTip];
+    [_disclosure setAccessibilityExpanded:_expanded];
+    [_chart updateMacDisclosure:_expanded];
+}
+- (CGFloat)chartHeightWhenExpanded:(BOOL)expanded {
     CGFloat spares=0;
-    NSArray *sources=PFAdapterSources(_reading);
+    NSArray *sources=_chart.sourceAdapters;
     for(NSDictionary *row in sources)if(![row[@"state"] isEqual:@"active"])spares+=20;
     spares=MIN(160,spares);
     if(PFDedicatedZeroPort(_flow,sources))spares+=20;
-    CGFloat chartH=_expanded?ChartH+MAX(0,spares-60):ChartCompactH+spares;
-    _chart.frame=NSMakeRect(ContentInset,GraphY+3,content,chartH);
+    return expanded?ChartH+MAX(0,spares-44):ChartCompactH+spares;
+}
+- (void)beginDisclosure {
+    _disclosing=YES;
+    _smallHeight=[self chartHeightWhenExpanded:NO];
+    _fullHeight=[self chartHeightWhenExpanded:YES];
+    [_chart prepareDisclosureFromHeight:_smallHeight toHeight:_fullHeight opening:_expanded live:isfinite(PFValue(_reading,@"stamp"))];
+    [self applyDisclosurePhase:_expanded?0:1];
+}
+- (void)applyDisclosurePhase:(double)phase {
+    CGFloat amount=[PFLiquidBandView disclosureAmount:phase opening:_expanded];
+    _disclosureAmount=amount;
+    CGFloat h=round(_smallHeight+(_fullHeight-_smallHeight)*amount);
+    // Only move the existing footer and detail viewport. Do not rebuild text,
+    // the ledger or menus on every display frame.
+    CGFloat dy=h-NSHeight(_chart.frame);
+    if(dy!=0){
+        [_chart setFrameSize:NSMakeSize(NSWidth(_chart.frame),h)];
+        for(NSView *v in @[_note,_summaryRule,_summary,_inlineCard])v.frame=NSOffsetRect(v.frame,0,dy);
+        for(NSButton *button in _summaryButtons)button.frame=NSOffsetRect(button.frame,0,dy);
+        if(!_inlineCard.hidden){
+            [self updateDetailCap:NSMinY(_inlineCard.frame)];
+            [self applyInlineHeight:MIN(_detailCap,[self inlineHeaderHeight]+_detailNatural)];
+        }
+    }
+    _disclosureGlyph.frameCenterRotation=180*amount;
+    [_chart showDisclosure:amount];
+    [self requestPanelHeight];
+}
+- (void)stopDisclosure {
+    if(!_disclosing)return;
+    [_disclosureClock invalidate];_disclosureClock=nil;
+    _disclosing=NO;
+    [_chart endDisclosure];
+    _pendingReading=nil;
+}
+- (void)finishDisclosure {
+    NSDictionary *latest=_pendingReading?:_reading;
+    [self stopDisclosure];
+    [self setReading:latest demoKey:_demo];
+}
+- (void)tickDisclosure:(id)sender {
+    if(!_disclosing||sender!=_disclosureClock)return;
+    double elapsed=NSProcessInfo.processInfo.systemUptime-_disclosureStart;
+    double phase=_startPhase+(_expanded?1:-1)*elapsed/PFDisclosureDuration;
+    if(!self.window.visible||NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion||
+       (_expanded?phase>=1:phase<=0)){
+        [self finishDisclosure];return;
+    }
+    [self applyDisclosurePhase:phase];
+}
+- (void)toggleDestinations:(id)sender {
+    (void)sender;
+    if(!self.window.visible||NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion){
+        self.expanded=!self.expanded;
+    }else{
+        _expanded=!_expanded;
+        if(!_disclosing){
+            [self beginDisclosure];
+            if(@available(macOS 14.0,*)){
+                CADisplayLink *link=[self displayLinkWithTarget:self selector:@selector(tickDisclosure:)];
+                _disclosureClock=link;
+                [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+            }else{
+                NSTimer *timer=[NSTimer timerWithTimeInterval:1.0/60 target:self selector:@selector(tickDisclosure:) userInfo:nil repeats:YES];
+                _disclosureClock=timer;
+                [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+            }
+        }
+        // Keep the displayed position when switching between the two curves.
+        _startPhase=[PFLiquidBandView disclosurePhaseForAmount:_disclosureAmount opening:_expanded];
+        _disclosureStart=NSProcessInfo.processInfo.systemUptime;
+        [self updateDisclosureControl];
+    }
+    if(_expansionChanged)_expansionChanged(_expanded);
+}
+- (void)layoutPowerHeader:(CGFloat)width {
+    CGFloat left=ContentInset+5;
+    _actions.frame=NSMakeRect(width-ContentInset-27,6,28,28);
+    _disclosure.frame=NSMakeRect(NSMinX(_actions.frame)-30,6,28,28);
+    _actionGlyph.frame=NSInsetRect(_actions.frame,5,5);
+    if(!_disclosing){
+        if(!NSEqualRects(_disclosureGlyph.frame,NSInsetRect(_disclosure.frame,7,7))){
+            _disclosureGlyph.frameCenterRotation=0;
+            _disclosureGlyph.frame=NSInsetRect(_disclosure.frame,7,7);
+        }
+        _disclosureGlyph.frameCenterRotation=_expanded?180:0;
+    }
+    _powerGlyph.frame=NSMakeRect(left,10,24,20);
+    CGFloat levelWidth=_level.hidden?0:ceil(_level.fittingSize.width);
+    _level.frame=NSMakeRect(NSMaxX(_powerGlyph.frame)+3,10,levelWidth,20);
+    CGFloat start=NSMaxX(_level.frame)+(_level.hidden?2:6),end=NSMinX(_disclosure.frame)-5;
+    CGFloat available=MAX(1,end-start);
+    _modeText.font=[NSFont systemFontOfSize:_badge.hidden?12:11 weight:_level.hidden?NSFontWeightSemibold:NSFontWeightMedium];
+    if(_modeText.fittingSize.width>available)_modeText.font=[NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    _modeText.frame=NSMakeRect(start,_badge.hidden?11:4,available,_badge.hidden?18:16);
+    _badge.frame=NSMakeRect(start,20,available,16);
+    CGFloat statusWidth=MAX(_modeText.fittingSize.width,_badge.hidden?0:_badge.fittingSize.width);
+    _powerButton.frame=NSMakeRect(ContentInset,4,MIN(end,start+ceil(statusWidth)+5)-ContentInset,32);
+}
+- (void)layoutPanel {
+    CGFloat width=NSWidth(self.bounds)>0?NSWidth(self.bounds):PFPanelWidth;
+    CGFloat content=width-2*ContentInset;
+    [self layoutPowerHeader:width];
+    CGFloat chartH=_disclosing?NSHeight(_chart.frame):[self chartHeightWhenExpanded:_expanded];
+    _chart.frame=NSMakeRect(ContentInset,GraphY,content,chartH);
     CGFloat end=NSMaxY(_chart.frame);
-    NSString *note=_note.stringValue;
-    BOOL wraps=[note sizeWithAttributes:@{NSFontAttributeName:_note.font}].width>content-4;
-    CGFloat noteSpace=!note.length?0:wraps?29:16;
-    _note.hidden=!note.length;
-    _note.frame=NSMakeRect(ContentInset,end+1,content,noteSpace);
-    _summary.frame=NSMakeRect(ContentInset,end+6+noteSpace,content,42);
-    CGFloat col=(content-32)/3;
-    _actionGlyph.frame=NSMakeRect(content-25,13,15,15);
-    _actions.frame=NSMakeRect(NSMaxX(_summary.frame)-33,NSMinY(_summary.frame)+5,32,32);
+    CGFloat noteWidth=content-10;
+    _note.hidden=!_note.stringValue.length;
+    CGFloat noteSpace=_note.hidden?0:ceil([_note.cell cellSizeForBounds:NSMakeRect(0,0,noteWidth,80)].height)+6;
+    _note.frame=NSMakeRect(ContentInset+5,end+2,noteWidth,noteSpace);
+    _summaryRule.frame=NSMakeRect(ContentInset+4,end+noteSpace+3,content-8,1);
+    _summary.frame=NSMakeRect(ContentInset,end+noteSpace+8,content,44);
+    CGFloat col=content/3;
     for(NSUInteger i=0;i<3;i++){
-        _headings[i].frame=NSMakeRect(col*i+3,5,col-6,15);
-        _values[i].frame=NSMakeRect(col*i+3,21,col-6,15);
+        _summaryButtons[i].frame=NSMakeRect(ContentInset+col*i+1,NSMinY(_summary.frame)+1,col-2,42);
+        _headings[i].frame=NSMakeRect(col*i+2,3,col-4,16);
+        _values[i].frame=NSMakeRect(col*i+2,20,col-4,20);
         _summaryTickers[i].frame=_values[i].frame;
     }
     BOOL show=_activeRail!=PFNoInline;
     _inlineCard.hidden=!show;
     CGFloat inlineY=NSMaxY(_summary.frame)+8;
-    CGFloat offered=_activeRail==PFOptionsInline&&(_showExamples||_showLanguage)?184:151;
-    CGFloat room=self.maximumPanelHeight>0?self.maximumPanelHeight-inlineY-ContentInset:offered;
-    _detailCap=MIN(offered,MAX(PFDetailHeader+PFDetailMinViewport,room));
-    _inlineCard.frame=NSMakeRect(ContentInset,inlineY,content,show?MIN(_detailCap,MAX(PFDetailHeader+PFDetailMinViewport,NSHeight(_inlineCard.frame))):0);
-    _detailIcon.frame=NSMakeRect(PFDetailPad,8,14,14);
-    CGFloat titleX=PFDetailPad+22,valueStart=floor(content*.54);
-    _inlineTitle.frame=NSMakeRect(titleX,7,MAX(0,valueStart-titleX-9),20);
-    _inlineValue.frame=NSMakeRect(valueStart,7,content-valueStart-PFDetailPad,20);
-    _inlineSubtitle.frame=_inlineValue.frame;
-    _inlineTicker.frame=_inlineValue.frame;
+    [self updateDetailCap:inlineY];
+    CGFloat minimum=[self inlineHeaderHeight]+PFDetailMinViewport;
+    _inlineCard.frame=NSMakeRect(ContentInset,inlineY,content,show?MIN(_detailCap,MAX(minimum,NSHeight(_inlineCard.frame))):0);
     [self applyInlineHeight:NSHeight(_inlineCard.frame)];
+}
+- (void)updateDetailCap:(CGFloat)inlineY {
+    CGFloat offered=_activeRail>=0?270:_page==PFMenuExamples?238:178;
+    CGFloat minimum=[self inlineHeaderHeight]+PFDetailMinViewport;
+    CGFloat room=self.maximumPanelHeight>0?self.maximumPanelHeight-inlineY-ContentInset:offered;
+    _detailCap=MIN(offered,MAX(minimum,room));
 }
 - (void)applyInlineHeight:(CGFloat)height {
     NSRect card=_inlineCard.frame;card.size.height=height;_inlineCard.frame=card;
     // Outer clip owns both the width and rounded bottom edge. The separate
     // document margins protect text from the native scroller and the corners.
-    _scroll.frame=NSMakeRect(0,PFDetailHeader,NSWidth(card),MAX(0,height-PFDetailHeader));
+    CGFloat header=[self inlineHeaderHeight];
+    _scroll.frame=NSMakeRect(0,header,NSWidth(card),MAX(0,height-header));
 }
 - (void)requestPanelHeight {
     CGFloat height=ceil(NSMaxY(_inlineCard.hidden?_summary.frame:_inlineCard.frame)+ContentInset);
@@ -1469,111 +1808,143 @@ static const NSInteger PFNoInline=-1, PFOptionsInline=-2;
         _requestedHeight=height;
         if(_heightChanged)_heightChanged(height);else [self setFrameSize:NSMakeSize(NSWidth(self.bounds),height)];
     }
+    [self syncHover];
 }
-- (void)toggleRail:(PFRail)rail { [self openRail:_activeRail==(NSInteger)rail?PFNoInline:(NSInteger)rail]; }
+- (void)openSummary:(NSButton *)button { [self toggleRail:(PFRail)button.tag]; }
+- (void)toggleRail:(PFRail)rail {
+    if(rail==PFRailMac){[self toggleDestinations:nil];return;}
+    [self openRail:_activeRail==(NSInteger)rail?PFNoInline:(NSInteger)rail];
+}
 - (void)openRail:(NSInteger)rail {
     if(_activeRail==rail)return;
-    _detailNumberSession++;
-    _activeRail=rail;_showExamples=NO;_showLanguage=NO;_revealScroller=rail!=PFNoInline;
+    _activeRail=rail;_page=PFMenuSettings;_revealScroller=rail!=PFNoInline;
     [_scroll.contentView scrollToPoint:NSZeroPoint];
-    [self setReading:_reading demoKey:_demo paused:_paused];
+    [self setReading:_reading demoKey:_demo];
 }
 - (void)resetForMenuOpening {
-    _numberContext=nil;_detailNumberSession++;
-    _activeRail=PFNoInline;_showExamples=NO;_showLanguage=NO;_revealScroller=NO;_flash=nil;
+    [self stopDisclosure];
+    _numberContext=nil;
+    _includeExamples=NO;
+    _activeRail=PFNoInline;_page=PFMenuSettings;_revealScroller=NO;_flash=nil;
+    _back.hidden=YES;_closeDetail.hidden=YES;_loginSwitch.hidden=YES;
     for(NSButton *button in _optionButtons){button.hidden=YES;[button setAccessibilityElement:NO];}
     [_scroll.contentView scrollToPoint:NSZeroPoint];
+    [self setHoverTarget:nil];
 }
 - (BOOL)isExpanded {return _expanded;}
 - (void)setExpanded:(BOOL)expanded {
-    if(_expanded==expanded)return;
+    if(_expanded==expanded&&!_disclosing)return;
+    NSDictionary *latest=_pendingReading?:_reading;
+    [self stopDisclosure];
     _expanded=expanded;
-    [self setReading:_reading demoKey:_demo paused:_paused];
+    [self setReading:latest demoKey:_demo];
 }
 - (void)setLoginItem:(PFLoginItem)state {
-    if(_loginItem==state)return;
+    // A failed toggle can return the original service status. Reconcile the
+    // native switch with that result even when the model itself did not change.
     _loginItem=state;
-    if(_activeRail==PFOptionsInline)[self updateInline];
+    if(_activeRail==PFOptionsInline&&_page==PFMenuSettings)[self updateInline];
 }
 - (void)setWelcome:(NSString *)text {
     _welcome=[text copy];
-    [self setReading:_reading demoKey:_demo paused:_paused];
+    [self setReading:_reading demoKey:_demo];
 }
 - (void)flash:(NSString *)message {
     _flash=[message copy];NSUInteger ticket=++_flashTicket;
-    [self setReading:_reading demoKey:_demo paused:_paused];
+    [self setReading:_reading demoKey:_demo];
     NSAccessibilityPostNotificationWithUserInfo(NSApp,NSAccessibilityAnnouncementRequestedNotification,
         @{NSAccessibilityAnnouncementKey:message,NSAccessibilityPriorityKey:@(NSAccessibilityPriorityMedium)});
     __weak typeof(self) weakSelf=self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.8*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
         PFPanel *p=weakSelf;
         if(!p||p->_flashTicket!=ticket||!p->_flash)return;
-        p->_flash=nil;[p setReading:p->_reading demoKey:p->_demo paused:p->_paused];
+        p->_flash=nil;[p setReading:p->_reading demoKey:p->_demo];
     });
 }
-- (void)openPowerLedger { [self openRail:PFRailOther]; }
 - (void)openInputs { [self openRail:PFRailAdapter]; }
 - (void)openBattery { [self openRail:PFRailBattery]; }
 - (void)openChip { [self openRail:PFRailChip]; }
 - (void)simulateNodeClick:(PFRail)rail { [_chart performRailPress:rail]; }
+- (void)simulateDisclosureClick { [_disclosure performClick:nil]; }
 - (void)simulateOptionsClick { [_actions performClick:nil]; }
-- (void)toggleOptions:(id)sender {(void)sender;[self openRail:_activeRail==PFOptionsInline?PFNoInline:PFOptionsInline];}
+- (void)toggleOptions:(id)sender {
+    (void)sender;
+    [self toggleOptionsWithModifiers:NSApp.currentEvent.modifierFlags];
+}
+- (void)toggleOptionsWithModifiers:(NSEventModifierFlags)flags {
+    // Capture Option once so releasing it or refreshing telemetry never moves a row.
+    BOOL opening=_activeRail!=PFOptionsInline;
+    _includeExamples=opening&&(flags&NSEventModifierFlagOption);
+    [self openRail:opening?PFOptionsInline:PFNoInline];
+}
 
-- (NSArray<NSArray<NSString *> *> *)optionRows {
-    NSMutableArray *list=[NSMutableArray arrayWithObject:@[@"language",PFLFormat(@"语言 · %@",PFLanguageName(PFLanguageOverride()))]];
-    if(_showLanguage)for(NSString *choice in @[@"system",@"zh-Hans",@"zh-Hant",@"en"])
-        [list addObject:@[[@"lang:" stringByAppendingString:choice],PFLanguageName(choice)]];
-    [list addObjectsFromArray:@[
-        @[@"battery",PFL(@"电池明细")],@[@"copy",PFL(@"复制完整功率明细")],
-        @[@"examples",_showExamples?PFL(@"收起示例与原图回放"):PFL(@"展开示例与原图回放")]
-    ]];
-    if(_showExamples)for(NSString *k in [PFDemoOrder() arrayByAddingObjectsFromArray:@[@"dualAdapter",@"reference1",@"reference2"]]){
-        NSString *name=PFModeLabel(PFCompute(PFDemos()[k]).mode);
-        if([k isEqual:@"reference1"])name=PFLFormat(@"原图 · %@",PFCenterWatts(129));
-        else if([k isEqual:@"reference2"])name=PFLFormat(@"原图 · %@",PFCenterWatts(89));
-        else if([k isEqual:@"dualAdapter"])name=PFL(@"两路外接电源");
-        [list addObject:@[[ @"demo:" stringByAppendingString:k],[ @"    " stringByAppendingString:name]]];
+- (NSString *)optionHeading {
+    switch(_page){
+        case PFMenuSettings:return PFL(@"设置");
+        case PFMenuLanguage:return PFL(@"语言");
+        case PFMenuExamples:return PFL(@"示例与回放");
     }
-    [list addObject:@[_demo?@"live":@"pause",_demo?PFL(@"返回本机实时"):_paused?PFL(@"继续实时采样"):PFL(@"暂停本次采样")]];
-    NSDictionary *nodes=[_chart geometry][@"nodes"];
-    if(!nodes[railName(PFRailAdapter,_flow.hasBattery)])[list addObject:@[@"power",PFL(@"外接电源明细")]];
-    if(!nodes[railName(PFRailChip,_flow.hasBattery)])[list addObject:@[@"chip",PFL(@"芯片明细")]];
-    if(!nodes[railName(PFRailOther,_flow.hasBattery)])[list addObject:@[@"ledger",PFL(@"整机明细")]];
-    if(_loginItem!=PFLoginUnavailable)
-        [list addObject:@[@"login",_loginItem==PFLoginNeedsApproval?PFL(@"登录时启动 · 待系统允许"):PFL(@"登录时启动")]];
-    [list addObject:@[@"quit",PFL(@"退出 PowerSankey")]];
+}
+- (NSArray<NSArray<NSString *> *> *)optionRows {
+    NSMutableArray *list=[NSMutableArray new];
+    switch(_page){
+        case PFMenuSettings:
+            if(_demo)[list addObject:@[@"live",PFL(@"返回实时")]];
+            if(_includeExamples)[list addObject:@[@"examples",PFL(@"示例与回放")]];
+            [list addObject:@[@"language",PFL(@"语言")]];
+            if(_loginItem!=PFLoginUnavailable)
+                [list addObject:@[@"login",_loginItem==PFLoginNeedsApproval?PFL(@"登录时启动 · 待系统允许"):PFL(@"登录时启动")]];
+            [list addObject:@[@"update",[self updateTitle]]];
+            [list addObject:@[@"quit",PFL(@"退出 PowerSankey")]];
+            break;
+        case PFMenuLanguage:
+            for(NSString *choice in @[@"system",@"zh-Hans",@"zh-Hant",@"en"])
+                [list addObject:@[[@"lang:" stringByAppendingString:choice],PFLanguageName(choice)]];
+            break;
+        case PFMenuExamples:
+            for(NSString *k in [PFDemoOrder() arrayByAddingObjectsFromArray:@[@"dualAdapter",@"reference1",@"reference2"]]){
+                NSString *name=PFModeLabel(PFCompute(PFDemos()[k]).mode);
+                if([k isEqual:@"idle"])name=PFL(@"接电 · 电池空闲");
+                else if([k isEqual:@"reference1"])name=PFLFormat(@"原图 · %@",PFCenterWatts(129));
+                else if([k isEqual:@"reference2"])name=PFLFormat(@"原图 · %@",PFCenterWatts(89));
+                else if([k isEqual:@"dualAdapter"])name=PFL(@"两路外接电源");
+                [list addObject:@[[@"demo:" stringByAppendingString:k],name]];
+            }
+            break;
+    }
     return list;
 }
-- (void)pickOption:(NSButton *)sender {
-    NSArray *list=[self optionRows];
-    if(sender.tag<0||sender.tag>=(NSInteger)list.count)return;
-    NSString *act=list[sender.tag][0];
-    if([act isEqual:@"language"]){
-        _showLanguage=!_showLanguage;
-        _showExamples=NO;
-        [self scrollDetailToTopForAudit];
-        _revealScroller=YES;[self layoutPanel];[self updateInline];return;
-    }
+- (void)showOptionsPage:(PFOptionsPage)page {
+    _page=page;
+    _activeRail=PFOptionsInline;
+    _revealScroller=YES;
+    [_scroll.contentView scrollToPoint:NSZeroPoint];
+    [self layoutPanel];[self updateInline];
+}
+- (void)goBack:(id)sender {
+    (void)sender;
+    [self showOptionsPage:PFMenuSettings];
+}
+- (void)changeLogin:(id)sender {
+    (void)sender;
+    if(_toggleLogin)_toggleLogin();
+}
+- (void)pickOption:(PFOptionButton *)sender {
+    NSString *act=sender.actionKey;
+    if([act isEqual:@"examples"]){[self showOptionsPage:PFMenuExamples];return;}
+    if([act isEqual:@"language"]){[self showOptionsPage:PFMenuLanguage];return;}
     if([act hasPrefix:@"lang:"]){
-        if(PFSetLanguageOverride([act substringFromIndex:5])){
-            [self setReading:_reading demoKey:_demo paused:_paused];
-            if(_languageChanged)_languageChanged();
-        }
+        BOOL changed=PFSetLanguageOverride([act substringFromIndex:5]);
+        _page=PFMenuSettings;
+        [_scroll.contentView scrollToPoint:NSZeroPoint];
+        [self setReading:_reading demoKey:_demo];
+        if(changed&&_languageChanged)_languageChanged();
         return;
     }
-    if([act isEqual:@"examples"]){
-        _showLanguage=NO;
-        _showExamples=!_showExamples;_revealScroller=YES;[self layoutPanel];[self updateInline];return;
-    }
-    if([act isEqual:@"battery"]){[self openBattery];return;}
-    if([act isEqual:@"power"]){[self openInputs];return;}
-    if([act isEqual:@"chip"]){[self openChip];return;}
-    if([act isEqual:@"ledger"]){[self openPowerLedger];return;}
-    if([act isEqual:@"copy"]){[self copyLedger:nil];[self openRail:PFNoInline];[self flash:PFL(@"已复制明细")];return;}
-    if([act isEqual:@"login"]){if(_toggleLogin)_toggleLogin();return;}
+    if([act isEqual:@"login"]){[self changeLogin:sender];return;}
+    if([act isEqual:@"update"]){if(_updateAction)_updateAction();return;}
     if([act isEqual:@"quit"]){if(_quitApp)_quitApp();return;}
     [self openRail:PFNoInline];
-    if([act isEqual:@"pause"]){if(_togglePause)_togglePause();return;}
     if([act isEqual:@"live"]){if(_chooseDemo)_chooseDemo(nil);return;}
     if([act hasPrefix:@"demo:"]&&_chooseDemo)_chooseDemo([act substringFromIndex:5]);
 }
@@ -1585,23 +1956,21 @@ static const NSInteger PFNoInline=-1, PFOptionsInline=-2;
     [_scroll reflectScrolledClipView:_scroll.contentView];
 }
 - (void)simulateOptionAction:(NSString *)action {
+    if([action isEqual:@"login"]&&!_loginSwitch.hidden){[_loginSwitch performClick:nil];return;}
+    if([action isEqual:@"close"]&&!_closeDetail.hidden){[_closeDetail performClick:nil];return;}
+    if([action isEqual:@"back"]&&!_back.hidden){[_back performClick:nil];return;}
     NSArray *rows=[self optionRows];
     for(NSUInteger i=0;i<rows.count&&i<_optionButtons.count;i++){
         if([rows[i][0] isEqualToString:action]&&!_optionButtons[i].hidden){[_optionButtons[i] performClick:nil];return;}
     }
 }
-- (NSDictionary *)auditOptions {
-    NSMutableArray *items=[NSMutableArray new];
-    for(NSArray *row in [self optionRows])[items addObject:row[1]];
-    NSPasteboard *pb=[NSPasteboard pasteboardWithUniqueName];
-    [self copyTo:pb];
-    NSString *copy=[pb stringForType:NSPasteboardTypeString]?:@"";
-    BOOL same=[copy isEqual:[self ledgerText]];
-    [pb releaseGlobally];
-    return @{@"items":items,@"copyMatches":@(same),@"copyHasChip":@([copy containsString:PFL(@"芯片")]),@"copyHasBattery":@([copy containsString:PFL(@"电池净功率")])};
-}
 
+static NSArray<NSString *> *PFChipKeys(void) {return @[@"cpu",@"gpu",@"ane",@"dram",@"dcs"];}
+static NSArray<NSString *> *PFChipNames(void) {
+    return @[@"CPU",@"GPU",PFL(@"神经引擎"),PFL(@"内存"),PFL(@"内存控制器")];
+}
 static NSString *PFBatteryText(double w) {return !isfinite(w)?@"—":w>.004?[NSString stringWithFormat:@"+%@",PFWatts(w)]:PFWatts(w);}
+#if PF_TESTING
 static NSString *PFDifference(double w) {return isfinite(w)?[NSString stringWithFormat:@"%@%@",w>.004?@"+":@"",PFWatts(w)]:@"—";}
 
 // A load derived as input − battery always matches its own input. That zero is
@@ -1611,7 +1980,7 @@ static NSArray<NSString *> *PFInputDifferenceRow(PFFlow f) {
     return @[PFL(@"输入采样差额"),PFDifference(f.inputDifference)];
 }
 
-- (NSArray<NSArray<NSString *> *> *)rowsForRail:(NSInteger)rail {
+- (NSArray<NSArray<NSString *> *> *)reportRowsForRail:(NSInteger)rail {
     PFFlow f=_flow;NSDictionary *r=_reading,*a=PFAccount(r,f);
     NSString *rated=capacityText(@{@"cap":r[@"rated"]?:NSNull.null});
     NSString *low=PFValue(r,@"low")==1?PFL(@"开启"):PFValue(r,@"low")==0?PFL(@"关闭"):@"—";
@@ -1639,18 +2008,13 @@ static NSArray<NSString *> *PFInputDifferenceRow(PFFlow f) {
     } else if(rail==PFRailChip){
         [rows addObject:@[PFL(@"芯片合计"),PFChipWatts(f)]];
         NSString *source=r[@"chipSource"]; if([source isKindOfClass:NSString.class]&&source.length)[rows addObject:@[PFL(source),@""]];
-        NSArray *names=@[@"CPU",@"GPU",PFL(@"神经引擎"),PFL(@"内存"),PFL(@"内存控制器")];
-        NSArray *keys=@[@"cpu",@"gpu",@"ane",@"dram",@"dcs"];
+        NSArray *names=PFChipNames();
+        NSArray *keys=PFChipKeys();
         for(NSUInteger i=0;i<names.count;i++) {
             double w=PFValue(r,keys[i]);
             [rows addObject:@[names[i],f.chipComplete&&isfinite(w)?[NSString stringWithFormat:@"%@ · %@",PFWatts(w),PFPercentOf(w,f.chip)]:PFWatts(w)]];
         }
         if(!f.chipComplete)[rows addObject:@[PFL(@"读数不全时，「≥」是下限，不是完整功耗。"),@""]];
-    } else if(rail==PFRailDisplay||rail==PFRailUSB||rail==PFRailWiFi){
-        BOOL display=rail==PFRailDisplay, usb=rail==PFRailUSB;
-        double power=display?f.display:usb?f.usb:f.wifi;
-        [rows addObjectsFromArray:@[@[PFL(@"实际功率"),PFWatts(power)],@[PFL(@"整机占比"),PFPercentOf(power,f.system)],
-           @[display?PFL(@"只包含能读到的内屏背光，不包含外接显示器。"):usb?PFL(@"指 Mac 向外接设备供出的功率，不是 USB-C 适配器的输入。"):PFL(@"指系统提供的无线模块独立功率读数。"),@""]]];
     } else {
         [rows addObjectsFromArray:@[@[PFL(@"整机负载"),system],@[PFL(@"剩余未计量"),isfinite(f.other)?[NSString stringWithFormat:@"%@ · %@",PFWatts(f.other),a[@"residualShare"]]:@"—"],
                                     PFInputDifferenceRow(f),@[a[@"formula"],@""]]];
@@ -1668,50 +2032,227 @@ static NSArray<NSString *> *PFInputDifferenceRow(PFFlow f) {
     }
     return rows;
 }
+#endif
+static NSString *PFSystemWatts(PFFlow f) {
+    return f.derived&&isfinite(f.system)?[@"≈ " stringByAppendingString:PFWatts(f.system)]:PFWatts(f.system);
+}
+static NSString *PFBatteryLevel(PFFlow f) {
+    if(f.presenceKnown&&!f.hasBattery)return PFL(@"无电池");
+    return PFPercent(f.percent,0);
+}
+
+- (NSArray<PFDetailItem *> *)chipItems {
+    NSMutableArray *items=[NSMutableArray new];
+    NSArray *keys=PFChipKeys();
+    NSArray *names=PFChipNames();
+    double measured=0;
+    for(NSString *key in keys){
+        double w=PFValue(_reading,key);
+        if(w>=0)measured+=w;
+    }
+    // A package sensor can disagree with the individual counters. Never
+    // normalize partial readings to 100% or invent a missing component.
+    BOOL aligned=_flow.chipComplete&&measured<=_flow.chip+.01;
+    for(NSUInteger i=0;i<keys.count;i++){
+        double w=PFValue(_reading,keys[i]);
+        if(w>=0)[items addObject:PFPart(names[i],w,aligned?_flow.chip:NAN)];
+    }
+    if(!items.count&&(_flow.chipComplete||!isfinite(_flow.chip))){
+        NSString *note=PFValue(_reading,@"warmingChip")==1?PFL(@"芯片采样中"):
+            _flow.chipComplete?PFL(@"目前只能读取芯片总功率。"):PFL(@"暂时无法读取芯片功率。");
+        return @[PFItem(note,nil)];
+    }
+    if(!isfinite(_flow.chip))
+        [items addObject:PFItem(PFL(@"暂时无法读取芯片功率。"),nil)];
+    else if(!_flow.chipComplete)
+        [items addObject:PFItem(PFL(@"仅部分读数可用，显示的是功率下限。"),nil)];
+    else if(!aligned)
+        [items addObject:PFItem(PFL(@"分项与总功率暂未对齐，暂不显示占比。"),nil)];
+    return items;
+}
+- (NSArray<PFDetailItem *> *)batteryItems {
+    if(_flow.presenceKnown&&!_flow.hasBattery)return @[PFItem(PFL(@"此 Mac 没有内置电池。"),nil)];
+    NSMutableArray *items=[NSMutableArray new];
+    double minutes=PFValue(_reading,@"minutes"),temp=PFValue(_reading,@"temp"),low=PFValue(_reading,@"low");
+    BOOL charging=_flow.mode==PFCharging||_flow.mode==PFMicroCharge;
+    if(charging||(_flow.discharge>0&&!_flow.sourceTransition)){
+        [items addObject:PFItem(charging?PFL(@"充电功率"):PFL(@"放电功率"),PFWatts(fabs(_flow.battery)))];
+    }else{
+        [items addObject:PFItem(PFL(@"状态"),PFCompactModeLabel(_flow.mode))];
+    }
+    if(charging&&minutes>0&&minutes<=1440)[items addObject:PFItem(PFL(@"预计充满"),PFDuration(minutes))];
+    if(_flow.screenshotReplay&&isfinite(PFValue(_reading,@"limit")))
+        [items addObject:PFItem(PFL(@"回放中的充电上限"),PFPercent(PFValue(_reading,@"limit"),0))];
+    if(isfinite(temp))[items addObject:PFItem(PFL(@"电池温度"),[PFDecimal(temp,1) stringByAppendingString:@" °C"])];
+    if(low==0||low==1)[items addObject:PFItem(PFL(@"低电量模式"),low==1?PFL(@"开启"):PFL(@"关闭"))];
+    return items;
+}
+- (NSArray<PFDetailItem *> *)adapterItems {
+    if(_flow.sourceTransition)return @[PFItem(PFL(@"供电正在切换，未确认的输入暂不归到端口。"),nil)];
+    if(PFValue(_reading,@"plugged")==0)return @[PFItem(PFL(@"未连接外接电源。"),nil)];
+    NSMutableArray *items=[NSMutableArray new];
+    NSArray *ports=PFAdapterSources(_reading);
+    // The selected source comes first. Keep the physical slot number even when
+    // display order changes. A negotiated limit is never a measured input.
+    for(int pass=0;pass<2;pass++)for(NSDictionary *port in ports){
+        BOOL selected=[port[@"state"] isEqual:@"active"];
+        if(selected!=(pass==0))continue;
+        NSString *state=selected?PFL(@"系统选用"):[port[@"state"] isEqual:@"standby"]?PFL(@"未供电"):PFL(@"未确认");
+        PFDetailItem *source=PFItem(PFLFormat(@"电源 %@",slotText(port)),state);
+        source.section=items.count>0;
+        [items addObject:source];
+        NSString *name=portTitle(port);
+        if(name.length&&![name isEqual:PFLFormat(@"外接电源 %@",slotText(port))])
+            [items addObject:PFItem(name,nil)];
+        if(isfinite(PFValue(port,@"cap"))){
+            PFDetailItem *cap=PFItem(PFL(@"协商上限"),capacityText(port));
+            cap.help=PFL(@"协商上限不相加，不是实际瓦数。");[items addObject:cap];
+        }
+    }
+    if(!ports.count){
+        double rated=PFValue(_reading,@"rated");
+        if(rated>0)[items addObject:PFItem(PFL(@"协商上限"),capacityText(@{@"cap":@(rated)}))];
+        else [items addObject:PFItem(PFL(@"系统没有提供可列出的端口明细。"),nil)];
+    }
+    return items;
+}
+- (NSArray<PFDetailItem *> *)balanceItems {
+    NSDictionary *account=PFAccount(_reading,_flow);
+    if(!isfinite(_flow.other))return @[PFItem(account[@"formula"],nil)];
+    PFDetailItem *measured=PFItem(PFL(@"已计量合计"),PFWatts(_flow.measuredTotal));
+    measured.help=account[@"formula"];
+    NSMutableArray *items=[NSMutableArray arrayWithArray:@[
+        PFItem(PFL(@"整机负载"),PFSystemWatts(_flow)),measured,
+        PFItem(PFL(@"整机占比"),account[@"residualShare"]),
+        PFItem(PFL(@"整机功率减去已计量的部分，余量可能包含主板用电、转换损耗和采样误差。"),nil)]];
+    BOOL first=YES;
+    for(NSDictionary *estimate in account[@"estimates"]){
+        double w=PFValue(estimate,@"value");if(!isfinite(w))continue;
+        if(first){
+            PFDetailItem *heading=PFItem(PFL(@"参考估算，不从余量扣除"),nil);
+            heading.section=YES;[items addObject:heading];first=NO;
+        }
+        PFDetailItem *item=PFItem(estimate[@"name"],[@"≈ " stringByAppendingString:PFWatts(w)]);
+        item.help=estimate[@"source"];[items addObject:item];
+    }
+    return items;
+}
+- (NSArray<PFDetailItem *> *)detailItems {
+    switch(_activeRail){
+        case PFRailChip:return [self chipItems];
+        case PFRailOther:return [self balanceItems];
+        case PFRailAdapter:return [self adapterItems];
+        case PFRailBattery:return [self batteryItems];
+        default:break;
+    }
+    BOOL display=_activeRail==PFRailDisplay,usb=_activeRail==PFRailUSB;
+    double power=display?_flow.display:usb?_flow.usb:_flow.wifi;
+    NSMutableArray *items=[NSMutableArray new];
+    if(isfinite(power)&&_flow.splitBalanced&&_flow.system>.001&&power<=_flow.system)
+        [items addObject:PFItem(PFL(@"整机占比"),PFPercentOf(power,_flow.system))];
+    else if(!isfinite(power))[items addObject:PFItem(PFL(@"没有可用的独立功率读数"),nil)];
+    [items addObject:PFItem(display?PFL(@"仅统计内置屏幕的背光。"):usb?PFL(@"Mac 通过 USB 向外接设备供电。"):PFL(@"无线模块的独立功率读数。"),nil)];
+    return items;
+}
+- (void)closeDetail:(id)sender {
+    (void)sender;
+    [self openRail:PFNoInline];
+}
+- (NSString *)detailValue {
+    switch(_activeRail){
+        case PFRailChip:return PFChipWatts(_flow);
+        case PFRailAdapter:return PFWatts(_flow.adapter);
+        case PFRailBattery:return _flow.hasBattery?PFBatteryLevel(_flow):@"";
+        case PFRailOther:return PFWatts(_flow.other);
+        case PFRailDisplay:return PFWatts(_flow.display);
+        case PFRailUSB:return PFWatts(_flow.usb);
+        case PFRailWiFi:return PFWatts(_flow.wifi);
+        default:return @"";
+    }
+}
+- (void)updateHeader:(BOOL)options {
+    BOOL back=!_back.hidden;
+    NSString *heading=options?[self optionHeading]:_activeRail==PFRailChip?PFL(@"芯片分项"):
+        _activeRail==PFRailAdapter?PFL(@"外接电源"):_activeRail==PFRailDisplay?PFL(@"内屏背光"):
+        _activeRail==PFRailOther?PFL(@"未计量余量"):
+        railTitle((PFRail)_activeRail,_flow.hasBattery);
+    NSString *image=back?@"chevron.left":options?@"gearshape":_activeRail==PFRailOther?@"circle.dashed":railIcon((PFRail)_activeRail);
+    if(!back&&_activeRail==PFRailBattery)image=PFBatterySymbol(_flow);
+    _detailIcon.image=[[NSImage imageWithSystemSymbolName:image accessibilityDescription:nil]
+        imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:back?11:13 weight:NSFontWeightSemibold]];
+    _detailIcon.contentTintColor=NSColor.labelColor;
+    CGFloat width=NSWidth(_inlineCard.frame),header=[self inlineHeaderHeight];
+    CGFloat titleX=PFDetailPad+23,end=width-(_closeDetail.hidden?PFDetailPad:37);
+    _detailIcon.frame=NSMakeRect(PFDetailPad-1,floor((header-17)/2),17,17);
+    _inlineValue.stringValue=[self detailValue];
+    NSSize size=_inlineValue.fittingSize;
+    CGFloat valueWidth=options?0:ceil(size.width)+2;
+    _inlineValue.frame=NSMakeRect(end-valueWidth,floor((header-size.height)/2),valueWidth,size.height);
+    _inlineTitle.frame=NSMakeRect(titleX,floor((header-16)/2),MAX(1,end-valueWidth-titleX-6),18);
+    NSFont *titleFont=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    if([heading sizeWithAttributes:@{NSFontAttributeName:titleFont}].width+2>NSWidth(_inlineTitle.frame))
+        titleFont=[NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    [_inlineTitle prepare:heading font:titleFont
+        color:NSColor.labelColor width:NSWidth(_inlineTitle.frame) align:NSTextAlignmentLeft];
+    CGFloat backWidth=ceil([heading sizeWithAttributes:@{NSFontAttributeName:_inlineTitle.font}].width)+titleX+4;
+    _back.frame=NSMakeRect(5,3,MIN(backWidth,end-valueWidth-6),header-6);
+    _closeDetail.frame=NSMakeRect(width-34,4,30,30);
+    _closeDetail.toolTip=PFL(@"收起明细");[_closeDetail setAccessibilityLabel:_closeDetail.toolTip];
+    _headerRule.frame=NSMakeRect(PFDetailPad,header-1,width-2*PFDetailPad,1);
+    NSString *source=_activeRail==PFRailChip?_reading[@"chipSource"]:nil;
+    _inlineValue.toolTip=[source isKindOfClass:NSString.class]?PFL(source):nil;
+    [_inlineValue setAccessibilityHelp:_inlineValue.toolTip];
+    [_scroll setAccessibilityLabel:heading];
+}
 - (void)updateInline {
+    [_chart markDetail:_activeRail];
+    for(PFHoverButton *button in _summaryButtons){
+        BOOL active=_activeRail==button.tag;
+        if(button.prominent!=active){button.prominent=active;button.needsDisplay=YES;}
+        [button setAccessibilityExpanded:active];
+        button.toolTip=active?PFL(@"收起明细"):button.tag==PFRailAdapter?PFL(@"外接电源明细"):
+            button.tag==PFRailBattery?PFL(@"电池明细"):PFL(@"未计量余量");
+    }
     [_actions setAccessibilityValue:_activeRail==PFOptionsInline?PFL(@"已展开"):PFL(@"未展开")];
+    [_powerButton setAccessibilityExpanded:_activeRail==_powerButton.tag];
     _actionGlyph.contentTintColor=_activeRail==PFOptionsInline?NSColor.controlAccentColor:NSColor.labelColor;
+    _powerGlyph.contentTintColor=_activeRail==_powerButton.tag?NSColor.controlAccentColor:NSColor.labelColor;
     BOOL options=_activeRail==PFOptionsInline;
-    if(!options)for(NSButton *button in _optionButtons){button.hidden=YES;[button setAccessibilityElement:NO];}
+    BOOL root=options&&_page==PFMenuSettings;
+    _loginSwitch.hidden=!(options&&_page==PFMenuSettings&&(_loginItem==PFLoginOn||_loginItem==PFLoginOff));
+    _back.hidden=_page==PFMenuSettings;
+    [_actions setAccessibilityHelp:PFL(@"只读 · 不控制充电")];
+    _back.toolTip=PFL(@"返回");[_back setAccessibilityLabel:_back.toolTip];
+    _detailIcon.hidden=root;_inlineTitle.hidden=root;
+    if(!options)for(NSButton *button in _optionButtons)button.hidden=YES;
     [_actions setAccessibilityExpanded:options];
-    _inlineTicker.hidden=options||_activeRail==PFNoInline;
-    _inlineSubtitle.hidden=!options;
+    _closeDetail.hidden=_activeRail<0||!_back.hidden;
+    _inlineValue.hidden=_headerRule.hidden=_activeRail<0;
     if(_activeRail==PFNoInline){
+        _inlineValue.stringValue=@"";_inlineValue.toolTip=nil;
         _detailNatural=0;_inlineAlignment=@[];_document.frame=NSZeroRect;
         [self requestPanelHeight];return;
     }
-    NSString *heading=options?PFL(@"更多选项"):_activeRail==PFRailAdapter?PFL(@"外接电源"):_activeRail==PFRailBattery?PFL(@"电池"):
-      _activeRail==PFRailChip?PFL(@"芯片分项"):_activeRail==PFRailDisplay?PFL(@"内屏背光"):_activeRail==PFRailUSB?PFL(@"USB 外供"):
-      _activeRail==PFRailWiFi?@"Wi-Fi":PFL(@"整机功率明细");
-    NSString *image=options?@"ellipsis":_activeRail==PFRailOther?@"list.bullet":railIcon((PFRail)_activeRail);
-    _detailIcon.image=[[NSImage imageWithSystemSymbolName:image accessibilityDescription:nil]
-        imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightMedium]];
-    [_inlineTitle prepare:heading font:[NSFont systemFontOfSize:12 weight:NSFontWeightSemibold]
-        color:NSColor.labelColor width:NSWidth(_inlineTitle.frame) align:NSTextAlignmentLeft];
-    _inlineValue.stringValue=options?PFL(@"只读"):_activeRail==PFRailAdapter?PFWatts(_flow.adapter):
-      _activeRail==PFRailBattery?PFBatteryText(_flow.battery):_activeRail==PFRailChip?PFChipWatts(_flow):
-      _activeRail==PFRailDisplay?PFWatts(_flow.display):_activeRail==PFRailUSB?PFWatts(_flow.usb):
-      _activeRail==PFRailWiFi?PFWatts(_flow.wifi):PFWatts(_flow.system);
-    if(!options){
-        [_inlineTicker setNumberContextRevision:_numberContextRevision+_detailNumberSession];
-        [_inlineTicker setWatts:_inlineValue.stringValue size:11 dim:NO trailing:YES];
-    }
-    else { _inlineSubtitle.toolTip=PFL(@"只读 · 不控制充电");
-       [_inlineSubtitle prepare:_inlineValue.stringValue font:[NSFont systemFontOfSize:10.2 weight:NSFontWeightMedium]
-          color:NSColor.secondaryLabelColor width:NSWidth(_inlineSubtitle.frame) align:NSTextAlignmentRight]; }
-    [_scroll setAccessibilityLabel:heading];
-    NSArray *rows=options?[self optionRows]:[self rowsForRail:_activeRail];
-    while(_rowLabels.count<rows.count){
+    [self updateHeader:options];
+    NSArray *rows;
+    if(options)rows=[self optionRows];else rows=[self detailItems];
+    if(options)for(NSUInteger i=0;i<_rowLabels.count;i++)
+        _tracks[i].hidden=_rowLabels[i].hidden=_rowValues[i].hidden=_rowShares[i].hidden=YES;
+    while(!options&&_rowLabels.count<rows.count){
         PFDetailCell *l=[PFDetailCell new],*v=[PFDetailCell new],*q=[PFDetailCell new];
         [_document addSubview:l];[_document addSubview:v];[_document addSubview:q];
+        PFShareTrack *track=[PFShareTrack new];[_document addSubview:track];[_tracks addObject:track];
         [_rowLabels addObject:l];[_rowValues addObject:v];[_rowShares addObject:q];
     }
-    if(options)while(_optionButtons.count<rows.count){
-        NSButton *hot=[NSButton buttonWithTitle:@"" target:self action:@selector(pickOption:)];
-        hot.bordered=NO;
-        [hot setAccessibilityElement:YES];[hot setAccessibilityRole:NSAccessibilityButtonRole];
-        [_document addSubview:hot];[_optionButtons addObject:hot];
+    if(options){
+        while(_optionButtons.count<rows.count){
+            PFOptionButton *button=[[PFOptionButton alloc] initWithFrame:NSZeroRect];
+            button.target=self;button.action=@selector(pickOption:);
+            [_document addSubview:button positioned:NSWindowBelow relativeTo:_loginSwitch];[_optionButtons addObject:button];
+        }
+        for(NSUInteger i=rows.count;i<_optionButtons.count;i++)_optionButtons[i].hidden=YES;
     }
+    CGFloat header=[self inlineHeaderHeight];
     NSClipView *clip=_scroll.contentView;
     CGFloat previousY=NSMinY(clip.bounds),available=0,natural=0;
     // Legacy scrollers reserve horizontal space; overlay scrollers don't.
@@ -1719,9 +2260,10 @@ static NSArray<NSString *> *PFInputDifferenceRow(PFFlow f) {
     for(NSUInteger pass=0;pass<3;pass++){
         CGFloat docW=MAX(1,NSWidth(clip.bounds));
         CGFloat tail=PFDetailPad+(_scroll.scrollerStyle==NSScrollerStyleOverlay?3:0);
-        natural=[self layoutDetailRows:rows options:options width:docW trailingInset:tail];
-        CGFloat viewport=MIN(MAX(0,_detailCap-PFDetailHeader),natural);
-        [self applyInlineHeight:PFDetailHeader+viewport];
+        natural=options?[self layoutOptions:rows width:docW trailingInset:tail]:
+            [self layoutDetailRows:rows width:docW trailingInset:tail];
+        CGFloat viewport=MIN(MAX(0,_detailCap-header),natural);
+        [self applyInlineHeight:header+viewport];
         available=NSHeight(clip.bounds);
         _document.frame=NSMakeRect(0,0,docW,MAX(natural,available));
         [_scroll reflectScrolledClipView:clip];
@@ -1736,116 +2278,149 @@ static NSArray<NSString *> *PFInputDifferenceRow(PFFlow f) {
     _revealScroller=NO;
     [self requestPanelHeight];
 }
-- (CGFloat)layoutDetailRows:(NSArray *)rows options:(BOOL)options width:(CGFloat)docW trailingInset:(CGFloat)tail {
-    CGFloat left=PFDetailPad,right=docW-tail;
-    CGFloat valueLeft=floor(left+(right-left)*.49), y=2;
-    NSMutableArray *stats=[NSMutableArray new], *dividers=[NSMutableArray new];
-    BOOL columns=NO;
-    for(NSArray *row in rows)if(!options&&[row[1] containsString:@" W · "]&&[row[1] componentsSeparatedByString:@" · "].count==2){columns=YES;break;}
-    CGFloat shareWidth=47, shareGap=8, shareX=right-shareWidth;
+- (CGFloat)layoutOptions:(NSArray *)rows width:(CGFloat)width trailingInset:(CGFloat)tail {
+    BOOL root=_page==PFMenuSettings;
+    CGFloat left=8,right=width-tail+5;
+    CGFloat y=root?9:2;
+    NSMutableArray *stats=[NSMutableArray new],*dividers=[NSMutableArray new];
+    NSDictionary *icons=@{@"live":@"play.fill",@"language":@"globe",@"login":@"arrow.right.to.line",@"update":@"arrow.down.circle",@"quit":@"power",@"examples":@"play.rectangle"};
+    for(NSUInteger i=0;i<rows.count;i++){
+        NSString *key=rows[i][0],*name=rows[i][1],*icon=icons[key];
+        BOOL language=[key isEqual:@"language"],login=[key isEqual:@"login"],choice=[key hasPrefix:@"lang:"];
+        BOOL useSwitch=login&&_loginItem!=PFLoginNeedsApproval;
+        BOOL selected=(choice&&[[key substringFromIndex:5] isEqual:PFLanguageOverride()])||
+            ([key hasPrefix:@"demo:"]&&[[key substringFromIndex:5] isEqual:_demo]);
+        BOOL next=language||(login&&!useSwitch)||[key isEqual:@"examples"];
+        if([key isEqual:@"quit"]||[key isEqual:@"demo:reference1"]){
+            [dividers addObject:@(y+3)]; y+=7;
+        }
+        CGFloat w=right-left;
+        PFOptionButton *b=_optionButtons[i];b.actionKey=key;b.hidden=NO;
+        NSString *value=language?PFLanguageName(PFLanguageOverride()):[key isEqual:@"update"]?(_updateVersion?:@""):@"";
+        NSFont *font=[NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
+        NSFont *small=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+        CGFloat valueW=value.length?ceil([value sizeWithAttributes:@{NSFontAttributeName:small}].width)+4:0;
+        CGFloat start=icon?31:8,end=useSwitch?48:next||selected?28:8;
+        CGFloat labelW=MAX(1,w-start-end-(valueW?valueW+8:0));
+        CGFloat labelH=[b.label prepare:name font:font color:NSColor.labelColor width:labelW align:NSTextAlignmentLeft];
+        CGFloat h=MAX(30,labelH+10);
+        b.frame=NSMakeRect(left,y,w,h);
+        b.label.frame=NSMakeRect(start,floor((h-labelH)/2),labelW,labelH);
+        b.icon.hidden=!icon;
+        if(icon){
+            b.icon.frame=NSMakeRect(start-22,(h-16)/2,16,16);
+            b.icon.image=[[NSImage imageWithSystemSymbolName:icon accessibilityDescription:nil]
+                imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightMedium]];
+        }
+        b.mark.hidden=!(next||selected);
+        if(!b.mark.hidden){
+            b.mark.frame=NSMakeRect(w-21,(h-14)/2,14,14);
+            b.mark.contentTintColor=selected?NSColor.controlAccentColor:NSColor.secondaryLabelColor;
+            b.mark.image=[[NSImage imageWithSystemSymbolName:selected?@"checkmark":@"chevron.right" accessibilityDescription:nil]
+                imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:selected?12:10 weight:NSFontWeightSemibold]];
+        }
+        b.value.hidden=!value.length;
+        if(value.length){
+            [b.value prepare:value font:small color:NSColor.secondaryLabelColor width:valueW align:NSTextAlignmentRight];
+            b.value.frame=NSMakeRect(w-end-valueW,(h-16)/2,valueW,16);
+        }
+        b.toolTip=[key isEqual:@"live"]?PFL(@"返回本机实时"):name;
+        [b setAccessibilityElement:!useSwitch];[b setAccessibilityLabel:b.toolTip];
+        [b setAccessibilitySelected:selected];
+        [b setAccessibilityValue:choice&&selected?PFL(@"当前语言"):value.length?value:nil];
+        if(useSwitch){
+            _loginSwitch.hidden=NO;
+            _loginSwitch.state=_loginItem==PFLoginOn?NSControlStateValueOn:NSControlStateValueOff;
+            [_loginSwitch setAccessibilityLabel:name];
+            NSSize size=_loginSwitch.fittingSize;
+            _loginSwitch.frame=NSMakeRect(right-8-size.width,y+floor((h-size.height)/2),size.width,size.height);
+        }
+        b.needsDisplay=YES;
+        [stats addObject:@{@"row":@(i),@"rowFrame":PFBox(b.frame),@"left":b.label.inkStats}];
+        y+=h;
+    }
+    _document.dividers=dividers;_document.trailingInset=tail;_document.needsDisplay=YES;
+    _inlineAlignment=stats;
+    return y+7;
+}
+- (CGFloat)layoutDetailRows:(NSArray<PFDetailItem *> *)rows width:(CGFloat)docW trailingInset:(CGFloat)tail {
+    CGFloat left=PFDetailPad,right=docW-tail,available=right-left,y=4;
+    NSMutableArray *stats=[NSMutableArray new],*dividers=[NSMutableArray new];
+    NSFont *regular=[NSFont systemFontOfSize:12];
+    NSFont *caption=[NSFont systemFontOfSize:11];
+    NSFont *number=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+    NSFont *percent=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    CGFloat wattsWidth=62;
+    for(PFDetailItem *item in rows)if(isfinite(item.fraction))
+        wattsWidth=MAX(wattsWidth,ceil([item.value sizeWithAttributes:@{NSFontAttributeName:number}].width)+4);
     for(NSUInteger i=0;i<_rowLabels.count;i++){
         PFDetailCell *l=_rowLabels[i],*v=_rowValues[i],*q=_rowShares[i];
-        NSButton *button=i<_optionButtons.count?_optionButtons[i]:nil;
-        BOOL visible=i<rows.count;
-        l.hidden=!visible;v.hidden=!visible||options;q.hidden=YES;button.hidden=!visible||!options;
-        [button setAccessibilityElement:visible&&options];
-        if(!visible){
-            [v showNumber:@"" separator:_numberDecimal presentation:_numberPresentation identity:@"" rolling:NO];
-            [q showNumber:@"" separator:_numberDecimal presentation:_numberPresentation identity:@"" rolling:NO];
-            continue;
+        PFShareTrack *track=_tracks[i];
+        if(i>=rows.count){l.hidden=v.hidden=q.hidden=track.hidden=YES;continue;}
+        PFDetailItem *item=rows[i];
+        BOOL part=isfinite(item.fraction),note=!item.value.length;
+        NSString *share=part?PFPercentOf(item.fraction,1):@"";
+        if(item.section){[dividers addObject:@(y+3)];y+=7;}
+        l.hidden=NO;v.hidden=note;q.hidden=track.hidden=!part;
+        CGFloat valueWidth=note?0:part?wattsWidth:MIN(floor(available*.56),
+            ceil([item.value sizeWithAttributes:@{NSFontAttributeName:number}].width)+5);
+        CGFloat shareWidth=part?MAX(46,ceil([share sizeWithAttributes:@{NSFontAttributeName:percent}].width)+4):0;
+        CGFloat valueX=right-valueWidth,shareX=valueX-shareWidth-(part?8:0);
+        CGFloat nameWidth=MAX(1,shareX-left-(note?0:PFDetailGap));
+        CGFloat lh=[l prepare:item.name font:note?caption:regular color:note?NSColor.secondaryLabelColor:NSColor.labelColor
+            width:nameWidth align:NSTextAlignmentLeft];
+        CGFloat vh=[v prepare:item.value font:number color:NSColor.labelColor width:MAX(1,valueWidth) align:NSTextAlignmentRight];
+        [q prepare:share font:percent color:NSColor.secondaryLabelColor width:MAX(1,shareWidth) align:NSTextAlignmentRight];
+        CGFloat textHeight=MAX(lh,vh),top=y+(part?5:note?3:6);
+        l.frame=NSMakeRect(left,top,nameWidth,textHeight);
+        v.frame=NSMakeRect(valueX,top,valueWidth,textHeight);
+        q.frame=NSMakeRect(shareX,top,shareWidth,textHeight);
+        l.toolTip=v.toolTip=item.help;
+        l.semanticHeading=note&&item.section;
+        if(part){
+            track.fraction=item.fraction;
+            track.frame=NSMakeRect(left,top+textHeight+4,available,4);
+            track.needsDisplay=YES;
         }
-        NSArray<NSString *> *row=rows[i];
-        NSString *title=options?row[1]:row[0],*value=options?@"":row[1],*share=@"";
-        if(columns&&[value containsString:@" W · "]&&[value componentsSeparatedByString:@" · "].count==2){
-            NSArray *parts=[value componentsSeparatedByString:@" · "];value=parts.firstObject;share=parts.lastObject;
-        }
-        BOOL valueUsesShareColumn=columns&&([value hasSuffix:@" W"]||[value isEqual:@"—"]);
-        BOOL group=!options&&!value.length&&([title isEqualToString:PFL(@"以下只作估算，不从余量扣除")]||[title isEqualToString:PFL(@"未计量可能来自这些部件或误差")]);
-        BOOL secondary=!options&&!value.length&&!group;
-        BOOL languageControl=options&&[row[0] isEqual:@"language"];
-        BOOL languageChoice=options&&[row[0] hasPrefix:@"lang:"];
-        BOOL languageSelected=languageChoice&&[[row[0] substringFromIndex:5] isEqual:PFLanguageOverride()];
-        BOOL nested=options&&([row[0] hasPrefix:@"demo:"]||languageChoice);
-        NSString *mark=languageControl?(_showLanguage?@"⌃":@"⌄"):(languageSelected||(options&&[row[0] isEqual:@"login"]&&_loginItem==PFLoginOn))?@"✓":@"";
-        if(mark.length) share=mark;
-        NSString *name=nested?[title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]:title;
-        if(group||(options&&[row[0] isEqual:@"quit"])){
-            [dividers addObject:@(y+2)];y+=9;
-        }
-        CGFloat x=left+(nested?14:0);
-        CGFloat leftWidth=MAX(1,value.length?valueLeft-PFDetailGap-x:right-x-(mark.length?22:0));
-        CGFloat rightWidth=MAX(1,(valueUsesShareColumn?shareX-shareGap:right)-valueLeft);
-        NSFont *labelFont=[NSFont systemFontOfSize:secondary?10.5:11 weight:secondary?NSFontWeightRegular:group?NSFontWeightSemibold:NSFontWeightMedium];
-        BOOL digits=[value rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet].location!=NSNotFound||[value isEqual:@"—"];
-        NSFont *valueFont=digits?[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium]:
-            [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
-        CGFloat lH=[l prepare:name font:labelFont color:NSColor.labelColor width:leftWidth align:NSTextAlignmentLeft];
-        CGFloat vH=[v prepare:value font:valueFont color:NSColor.labelColor width:rightWidth align:NSTextAlignmentRight];
-        CGFloat qH=[q prepare:share font:valueFont color:NSColor.labelColor width:shareWidth align:NSTextAlignmentRight];
-        CGFloat h=MAX(options?27:23,MAX(MAX(lH,vH),qH)+6);
-        CGFloat textY=y+(options?3:1);
-        l.frame=NSMakeRect(x,textY,leftWidth,h-(textY-y));v.frame=NSMakeRect(valueLeft,textY,rightWidth,h-(textY-y));
-        q.frame=NSMakeRect(shareX,textY,shareWidth,h-(textY-y));q.hidden=!share.length;q.decorative=options;
-        l.decorative=options;l.semanticHeading=group;
-        l.toolTip=row.count>2&&[row[2] length]?row[2]:name;v.toolTip=row.count>2&&[row[2] length]?row[2]:value;
-        v.hidden=!value.length;
-        NSString *context=[NSString stringWithFormat:@"%ld/%ld/%ld:%@:%@",
-           (long)_detailNumberSession,(long)_activeRail,(long)_numberContextRevision,title,row.count>2?row[2]:@""];
-        // Negotiated capacity is information about the connector, not
-        // metered power. Keep its text static even when negotiation changes.
-        BOOL metadata=[title isEqual:PFL(@"协商上限")]||[title isEqual:PFL(@"当前协商上限")];
-        [v showNumber:(options||metadata)?@"":value separator:_numberDecimal presentation:_numberPresentation identity:context rolling:NO];
-        [q showNumber:options?@"":share separator:_numberDecimal presentation:_numberPresentation identity:context rolling:NO];
-        if(options){
-            button.frame=NSMakeRect(x-4,y,right-x+8,h);button.tag=i;button.title=@"";
-            button.toolTip=name;[button setAccessibilityLabel:name];
-            [button setAccessibilitySelected:languageSelected];
-            [button setAccessibilityExpanded:languageControl?_showLanguage:([row[0] isEqual:@"examples"]&&_showExamples)];
-            [button setAccessibilityValue:languageControl?(_showLanguage?PFL(@"已展开"):PFL(@"已收起")):
-                languageChoice?(languageSelected?PFL(@"当前语言"):nil):
-                [row[0] isEqual:@"login"]?(_loginItem==PFLoginOn?PFL(@"开启"):PFL(@"关闭")):
-                [row[0] isEqual:@"examples"]?(_showExamples?PFL(@"已展开"):PFL(@"已收起")):nil];
-        }
-        [stats addObject:@{@"row":@(i),@"left":[l inkStats],@"right":value.length?[v inkStats]:NSNull.null,
-             @"share":share.length?[q inkStats]:NSNull.null,@"fullWidth":@(!value.length),
-             @"rowFrame":PFBox(NSMakeRect(left,y,right-left,h)),@"accessibleText":@([l isAccessibilityElement]),
-             @"accessibleButton":@(options&&button&&!button.hidden)}];
+        CGFloat h=textHeight+(part?18:note?7:12);
+        [stats addObject:@{@"row":@(i),@"left":l.inkStats,@"right":note?NSNull.null:v.inkStats,
+            @"share":part?q.inkStats:NSNull.null,@"fraction":part?@(item.fraction):NSNull.null,
+            @"rowFrame":PFBox(NSMakeRect(left,y,available,h))}];
         y+=h;
     }
     _document.dividers=dividers;_document.trailingInset=tail;_document.needsDisplay=YES;
     _inlineAlignment=stats;
     return y+PFDetailTail;
 }
+#if PF_TESTING
 - (NSString *)ledgerText {
+    static const PFRail PFPanelSectionRails[] = {PFRailAdapter,PFRailBattery,PFRailChip,PFRailMac};
     NSArray *sections=@[PFL(@"电源"),PFL(@"电池"),PFL(@"芯片"),PFL(@"整机明细")];
     NSMutableArray *out=[NSMutableArray arrayWithArray:@[PFL(@"PowerSankey · 完整功率明细"),PFModeLabel(_flow.mode),
-         _demo?PFL(@"示例／截图回放 · 非实测"):_paused?PFL(@"已暂停 · 上次读数"):PFL(@"本机读数")]];
+         _demo?PFL(@"示例／截图回放 · 非实测"):PFL(@"本机读数")]];
     for(NSUInteger i=0;i<4;i++){
         [out addObjectsFromArray:@[@"",sections[i]]];
-        for(NSArray<NSString *> *r in [self rowsForRail:PFPanelSectionRails[i]]){
+        for(NSArray<NSString *> *r in [self reportRowsForRail:PFPanelSectionRails[i]]){
             [out addObject:r[1].length?[NSString stringWithFormat:PFL(@"%@：%@%@"),r[0],r[1],r.count>2&&r[2].length?PFLFormat(@"明细补充 %@",r[2]):@""]:r[0]];
         }
     }
     return [out componentsJoinedByString:@"\n"];
 }
-- (void)copyTo:(NSPasteboard *)pb {
-    [pb clearContents];[pb setString:[self ledgerText] forType:NSPasteboardTypeString];
-}
-- (void)copyLedger:(id)sender {(void)sender;[self copyTo:NSPasteboard.generalPasteboard];}
+#endif
 
-- (void)setReading:(NSDictionary *)reading demoKey:(NSString *)key paused:(BOOL)paused {
-    _reading=reading;_demo=[key copy];_paused=paused;_flow=PFCompute(reading);
+- (void)setReading:(NSDictionary *)reading demoKey:(NSString *)key {
+    if(_disclosing&&(_demo!=key&&![_demo isEqual:key]))[self stopDisclosure];
+    // A refresh during a fold must not change either endpoint. Only defer
+    // presentation; the sampling cadence and the most recent reading survive.
+    if(_disclosing&&reading!=_reading){_pendingReading=reading;return;}
+    _reading=reading;_demo=[key copy];_flow=PFCompute(reading);
     NSInteger presentation=PFPresentationRevision();
     NSString *decimal=PFDecimalSeparator();
-    _numberDecimal=decimal;_numberPresentation=presentation;
-    [_meter setAccessibilityLabel:PFL(@"电池电量")];
-    _actions.toolTip=PFL(@"在功率图下展开选项");[_actions setAccessibilityLabel:PFL(@"更多选项")];
     for(PFNumberView *ticker in _summaryTickers)[ticker setDecimalSeparator:decimal presentationRevision:presentation];
-    [_inlineTicker setDecimalSeparator:decimal presentationRevision:presentation];
     [_chart setDecimalSeparator:decimal presentationRevision:presentation];
     PFFlow f=_flow;NSArray *ports=PFAdapterSources(reading);
     _chart.sourceAdapters=ports;
-    // Warm-up lasts under half a second and the badge already names it. A note here would
+    // The header already names the warm-up phase. A note here would
     // only make the panel grow and shrink each time it opens.
     BOOL settling=f.mode==PFStarting||PFValue(reading,@"cachedFrame")==1||PFValue(reading,@"warmingChip")==1;
     NSString *settlingNote=f.mode==PFStarting?PFL(@"正在读取本机电源、芯片和屏幕…"):PFValue(reading,@"cachedFrame")==1?
@@ -1857,31 +2432,14 @@ static NSArray<NSString *> *PFInputDifferenceRow(PFFlow f) {
       !f.splitBalanced&&isfinite(f.system)?PFL(@"分项读数未对齐，支路宽度仅供参考。"):
       @"";
     _note.toolTip=_note.stringValue;
-    NSString *mode=PFCompactModeLabel(f.mode);
-    _modeText.stringValue=ports.count>1?PFLFormat(@"%@ · %@ 路电源",mode,PFDecimal(ports.count,0)):mode;
-    _badge.stringValue=f.screenshotReplay?PFL(@"原图回放 · 非实测"):key?PFL(@"演示 · 非实测"):paused?PFL(@"已暂停 · 上次读数"):PFValue(reading,@"cachedFrame")==1?PFL(@"上次读数 · 更新中"):PFValue(reading,@"warmingChip")==1?PFL(@"芯片采样中"):f.mode==PFTransition?PFL(@"读数更新中"):reading.count?PFL(@"本机实测"):PFL(@"等待读取");
-    _modeText.toolTip=PFModeLabel(f.mode);
+    [self updatePowerHeader];
+    _badge.stringValue=f.screenshotReplay?PFL(@"原图回放 · 非实测"):key?PFL(@"演示 · 非实测"):PFValue(reading,@"cachedFrame")==1?PFL(@"上次读数 · 更新中"):PFValue(reading,@"warmingChip")==1?PFL(@"芯片采样中"):f.mode==PFTransition?PFL(@"读数更新中"):reading.count?PFL(@"本机实测"):PFL(@"等待读取");
+    _badge.hidden=!_flash&&!key&&!settling&&!f.screenshotReplay&&f.mode!=PFTransition;
     if(_flash)_badge.stringValue=_flash;
     _badge.toolTip=settling?settlingNote:_badge.stringValue;
+    if(!_badge.hidden)_powerButton.toolTip=[NSString stringWithFormat:@"%@ · %@",_powerButton.toolTip,_badge.toolTip];
     [self layoutPanel];
-    _meter.readout=f.presenceKnown&&!f.hasBattery?PFL(@"无电池"):!isfinite(f.percent)?@"—":PFPercent(f.percent,0);
-    BOOL plugged=PFValue(reading,@"plugged")==1;
-    _meter.color=f.screenshotReplay?rgb(16,166,86):(!plugged||f.mode==PFDischarging)?NSColor.systemOrangeColor:
-      (f.mode==PFCharging||f.mode==PFHybrid||f.mode==PFFull)?NSColor.systemGreenColor:NSColor.controlAccentColor;
-    _meter.percent=f.percent;_meter.limit=f.screenshotReplay?PFValue(reading,@"limit"):NAN;_meter.marker=isfinite(_meter.limit);
-    NSString *state=plugged?(f.mode==PFCharging?@"charging":@"plugged"):@"battery";
-    if(![_meter.iconState isEqual:state]){
-        _meter.iconState=state;
-        NSImage *icon=plugged?verticalPlug(f.mode==PFCharging,13):
-            [[NSImage imageWithSystemSymbolName:@"battery.75" accessibilityDescription:nil] imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium]];
-        if(icon) _meter.statusImage=[NSImage imageWithSize:icon.size flipped:NO drawingHandler:^BOOL(NSRect r){
-            [icon drawInRect:r fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
-            [[NSColor.labelColor colorWithAlphaComponent:.72] setFill];NSRectFillUsingOperation(r,NSCompositingOperationSourceAtop);
-            return YES;
-        }];
-    }
-    [_meter setNeedsDisplay:YES];
-    BOOL readingFresh=!paused&&PFValue(reading,@"cachedFrame")!=1;
+    BOOL readingFresh=PFValue(reading,@"cachedFrame")!=1;
     BOOL settled=f.mode!=PFStarting&&f.mode!=PFTransition&&f.mode!=PFStateUnknown&&f.mode!=PFChargePending;
     BOOL eligible=readingFresh&&settled&&!f.screenshotReplay&&isfinite(f.system)&&f.system>.009;
     _readoutsRolling=readingFresh&&settled&&!f.screenshotReplay&&PFValue(reading,@"warmingChip")!=1;
@@ -1898,58 +2456,78 @@ static NSArray<NSString *> *PFInputDifferenceRow(PFFlow f) {
     // change. The balance carries its own route revision independently.
     [_chart setNumberContextRevision:_numberContextRevision];
     [_chart updateOptionalRails:reading flow:f demo:key fresh:readingFresh];
-    [_chart update:f expanded:_expanded liveGeometry:isfinite(PFValue(reading,@"stamp")) fresh:readingFresh pulse:eligible];
+    if(!_disclosing)[_chart update:f expanded:_expanded liveGeometry:isfinite(PFValue(reading,@"stamp")) fresh:readingFresh pulse:eligible];
+    [self updateDisclosureControl];
     for(PFNumberView *ticker in _summaryTickers)[ticker setNumberContextRevision:_numberContextRevision];
     // Digits roll only inside the diagram; every other readout switches directly.
     for(PFNumberView *ticker in _summaryTickers)[ticker setRollingAllowed:NO];
-    [_inlineTicker setRollingAllowed:NO];
-    [_meter applyNumberFormat:decimal presentation:presentation context:_numberContextRevision rolling:NO];
-    NSArray *titles=@[ports.count>1?PFL(@"外接合计"):PFL(@"外接输入"),PFL(@"摘要 · 电池净功率"),PFL(@"未计量余量")];
+    NSString *batteryLabel=PFL(@"摘要 · 电池净功率");
+    if(!f.sourceTransition){
+        if(f.charge>0)batteryLabel=PFL(@"电池充电");
+        else if(f.discharge>0)batteryLabel=PFL(@"电池放电");
+    }
+    NSArray *titles=@[ports.count>1?PFL(@"外接合计"):PFL(@"外接输入"),batteryLabel,PFL(@"未计量余量")];
     for(NSUInteger i=0;i<3;i++){
-        [_headings[i] prepare:titles[i] font:[NSFont systemFontOfSize:10 weight:NSFontWeightMedium]
-          color:NSColor.labelColor width:NSWidth(_headings[i].frame) align:NSTextAlignmentCenter];
+        [_headings[i] prepare:titles[i] font:[NSFont systemFontOfSize:11 weight:NSFontWeightRegular]
+          color:NSColor.secondaryLabelColor width:NSWidth(_headings[i].frame) align:NSTextAlignmentCenter];
     }
     _values[0].stringValue=PFWatts(f.adapter);
     _values[1].stringValue=PFBatteryText(f.battery);_values[1].toolTip=PFL(@"+ 充电，− 放电");
     _values[2].stringValue=PFWatts(f.other);
-    for(NSUInteger j=0;j<2;j++)[_summaryTickers[j] setWatts:_values[j].stringValue size:11.2 dim:NO trailing:NO];
-    [_summaryTickers[2] setWatts:@"—" size:11.2 dim:NO trailing:NO];
+    for(NSUInteger j=0;j<2;j++)[_summaryTickers[j] setWatts:_values[j].stringValue size:12.5 dim:NO trailing:NO];
+    [_summaryTickers[2] setWatts:@"—" size:12.5 dim:NO trailing:NO];
     [_summaryTickers[2] setBalanceWatts:_values[2].stringValue routeRevision:_chart.balanceRouteRevision
                               animated:NO];
-    [_summary setAccessibilityLabel:[NSString stringWithFormat:PFL(@"外接输入 %@，电池净功率 %@，未计量余量 %@"),_values[0].stringValue,_values[1].stringValue,_values[2].stringValue]];
+    for(NSUInteger i=0;i<_summaryButtons.count;i++){
+        PFHoverButton *button=_summaryButtons[i];
+        [button setAccessibilityLabel:titles[i]];
+        [button setAccessibilityValue:_values[i].stringValue];
+    }
     [self updateInline];
 }
 - (NSDictionary *)animationProbe {
     NSMutableDictionary *report=[[_chart animationProbe] mutableCopy];
+    report[@"disclosurePhase"]=@(_disclosing?_disclosureAmount:(_expanded?1:0));
+    report[@"chartHeight"]=@(NSHeight(_chart.frame));
+    report[@"summaryY"]=@(NSMinY(_summary.frame));
     report[@"balanceFooter"]=[_summaryTickers[2] balanceProbe];
     report[@"balanceFooterBox"]=PFBox([self convertRect:_summaryTickers[2].bounds fromView:_summaryTickers[2]]);
     return report;
 }
-- (void)setPulseDisplayed:(BOOL)displayed {[_chart setPulseDisplayed:displayed];}
+- (void)setPulseDisplayed:(BOOL)displayed {
+    [_chart setPulseDisplayed:displayed];
+    if(!displayed&&_disclosing)[self finishDisclosure];
+    if(displayed)[self syncHover];else [self setHoverTarget:nil];
+}
 - (NSDictionary *)pulseProbe {return [_chart pulseProbe];}
 - (NSDictionary *)diagnostic {
     NSMutableArray *controls=[NSMutableArray new];
     for(NSView *v in self.subviews) if([v isKindOfClass:NSButton.class]&&NSMinY(v.frame)<NSMinY(_chart.frame)) [controls addObject:@(NSMinY(v.frame))];
     NSInteger i=_activeRail;
-    NSArray *contents=i==PFOptionsInline?[self optionRows]:i>=0?[self rowsForRail:i]:@[];
+    NSMutableArray *contents=[NSMutableArray new];
+    if(i==PFOptionsInline)[contents addObjectsFromArray:[self optionRows]];
+    else if(i>=0)for(PFDetailItem *item in [self detailItems])[contents addObject:@[item.name,item.value]];
     NSMutableArray *optionAX=[NSMutableArray new];
     if(i==PFOptionsInline)for(NSUInteger j=0;j<contents.count&&j<_optionButtons.count;j++){
-        NSButton *b=_optionButtons[j];
+        NSControl *b=[contents[j][0] isEqual:@"login"]&&!_loginSwitch.hidden?_loginSwitch:_optionButtons[j];
         [optionAX addObject:@{@"key":contents[j][0],@"label":b.accessibilityLabel?:@"",
                               @"role":b.accessibilityRole?:@"",@"value":b.accessibilityValue?:@"",
                               @"expanded":@(b.isAccessibilityExpanded),@"selected":@(b.isAccessibilitySelected),
                               @"box":PFBox(b.frame)}];
     }
-    NSUInteger exposed=0;
+    NSUInteger exposed=_loginSwitch.hidden?0:1;
     for(NSButton *b in _optionButtons)if(b.isAccessibilityElement&&!b.hidden)exposed++;
-    return @{@"optionsExposedAX":@(exposed),@"locale":PFLanguage(),@"languageOverride":PFLanguageOverride(),@"decimalSeparator":PFDecimalSeparator(),
+    NSMutableArray *shortcuts=[NSMutableArray new];
+    for(NSButton *shortcut in _summaryButtons)[shortcuts addObject:PFBox(shortcut.frame)];
+    return @{@"summaryBoxes":shortcuts,@"closeBox":PFBox(_closeDetail.frame),@"canCloseDetail":@(!_closeDetail.hidden),@"detailValue":_inlineValue.stringValue,
+       @"detailSource":_inlineValue.toolTip?:@"",@"canGoBack":@(!_back.hidden),@"optionsExposedAX":@(exposed),@"locale":PFLanguage(),@"languageOverride":PFLanguageOverride(),@"decimalSeparator":PFDecimalSeparator(),
        @"choiceRows":i==PFOptionsInline?contents:@[],@"optionAX":optionAX,@"optionsBox":PFBox(_actions.frame),
-       @"modeAX":_modeText.toolTip?:@"",@"meterAX":_meter.accessibilityLabel?:@"",
+       @"modeAX":_modeText.toolTip?:@"",@"meterAX":_powerButton.accessibilityLabel?:@"", @"disclosureBox":PFBox(_disclosure.frame),@"powerBox":PFBox(_powerButton.frame),@"badgeVisible":@(!_badge.hidden),
        @"summaryLabels":@[_headings[0].inkStats[@"text"]?:@"",_headings[1].inkStats[@"text"]?:@"",_headings[2].inkStats[@"text"]?:@""],
        @"mode":PFModeKey(_flow.mode),@"title":_modeText.stringValue,@"power":PFWatts(_flow.system),
        @"adapter":PFWatts(_flow.adapter),@"battery":PFWatts(_flow.battery),@"display":PFWatts(_flow.display),
        @"charge":_flow.showsCharge?PFWatts(isfinite(_flow.battery)?_flow.charge:NAN):PFL(@"无支路"),
-       @"readMode":_badge.stringValue,@"percent":_meter.readout,@"meterAlignment":[_meter alignmentMetrics],@"detailAlignment":_inlineAlignment?:@[],
+       @"readMode":_badge.stringValue,@"percent":PFBatteryLevel(_flow),@"levelBox":PFBox(_level.frame),@"modeBox":PFBox(_modeText.frame),@"detailAlignment":_inlineAlignment?:@[],
        @"detailViewport":PFBox(_scroll.frame),@"detailClip":PFBox(_scroll.contentView.bounds),
        @"detailDocument":PFBox(_document.bounds),@"detailDocumentNatural":@(_detailNatural),
        @"detailScrollMax":@(MAX(0,NSHeight(_document.bounds)-NSHeight(_scroll.contentView.bounds))),
@@ -1962,8 +2540,8 @@ static NSArray<NSString *> *PFInputDifferenceRow(PFFlow f) {
        @"thermal":(isfinite(PFValue(_reading,@"temp"))?[PFDecimal(PFValue(_reading,@"temp"),1) stringByAppendingString:@" °C"]:@"—"),
        @"timeToFull":PFDuration(PFValue(_reading,@"minutes")),@"externalInputs":PFAdapterSources(_reading),
        @"width":@(NSWidth(self.bounds)),@"height":@(_requestedHeight),@"pulse":[self pulseProbe],@"graphOrigin":@[@(NSMinX(_chart.frame)),@(NSMinY(_chart.frame))],
-       @"summaryCorner":@(PFSpecRadius),
-       @"headerControls":controls,@"topButtonCount":@(controls.count),@"meterInteractive":@([_meter isKindOfClass:NSControl.class]),
+       @"summaryCorner":@0,
+       @"headerControls":controls,@"topButtonCount":@(controls.count),@"meterInteractive":@(!_powerButton.hidden),
        @"optionsBelowChart":@(NSMinY(_actions.frame)>NSMaxY(_chart.frame)),@"modeTextFits":@([_modeText.stringValue sizeWithAttributes:@{NSFontAttributeName:_modeText.font}].width<=NSWidth(_modeText.frame)),
        @"chartVisible":@(!_chart.hidden),@"oneInline":@(i!=PFNoInline),@"inlineRail":i==PFOptionsInline?@"选项":i<0?@"none":railName((PFRail)i,_flow.hasBattery),
        @"inlineBelowChart":@(i==PFNoInline||NSMinY(_inlineCard.frame)>NSMaxY(_chart.frame)),
@@ -1972,7 +2550,10 @@ static NSArray<NSString *> *PFInputDifferenceRow(PFFlow f) {
        @"routes":[_chart routes],@"bandWidths":[_chart bandWidths],
        @"nativeGlass":@(_chart.nativeGlassCount),@"glassBands":@(_chart.glassBandCount),
        @"interactiveGlass":@(_chart.interactiveGlassCount),@"expanded":@(_expanded),@"usb":PFWatts(_flow.usb),
-       @"account":PFAccount(_reading,_flow),@"chipReadout":PFChipWatts(_flow),@"ledgerText":[self ledgerText],
-       @"showingLedger":@(i==PFRailOther),@"showingInputs":@(i==PFRailAdapter)};
+       @"account":PFAccount(_reading,_flow),@"chipReadout":PFChipWatts(_flow),
+#if PF_TESTING
+       @"ledgerText":[self ledgerText],
+#endif
+       @"showingInputs":@(i==PFRailAdapter)};
 }
 @end

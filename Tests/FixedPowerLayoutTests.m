@@ -4,7 +4,7 @@
 
 // These checks enter through PFPanel's live renderer, not a duplicate geometry
 // formula. A separate set of synthetic inputs traverses changing wattages in
-// the same panel, including pause/cache, standby, and a change of topology.
+// the same panel, including cached readings, standby, and a change of topology.
 static NSArray *box(NSDictionary *g,NSString *k){
     NSArray *b=g[@"nodes"][k][@"box"];assert(b.count==4);return b;
 }
@@ -13,14 +13,14 @@ static NSDictionary *ribbon(NSDictionary *g,NSString *key){
     return nil;
 }
 static void near(double a,double b){if(fabs(a-b)>1e-5){fprintf(stderr,"%g != %g\n",a,b);abort();}}
-static NSDictionary *render(PFPanel *p,NSString *key,NSDictionary *values,BOOL paused){
+static NSDictionary *render(PFPanel *p,NSString *key,NSDictionary *values){
     NSMutableDictionary *r=[PFDemos()[key] mutableCopy];[r addEntriesFromDictionary:values];
     r[@"stamp"]=@(NSProcessInfo.processInfo.systemUptime);
-    [p setReading:r demoKey:nil paused:paused];return p.diagnostic;
+    [p setReading:r demoKey:nil];return p.diagnostic;
 }
 static void chkCharge(PFPanel *p,BOOL full,double sys,double charge){
     NSDictionary *g=render(p,@"charging",@{@"adapter":@(sys+charge),@"system":@(sys),@"battery":@(charge),
-        @"chip":@(sys*.4),@"display":@0},NO)[@"geometry"];
+        @"chip":@(sys*.4),@"display":@0})[@"geometry"];
     NSArray *ac=box(g,@"适配器"), *mac=box(g,@"Mac"), *cell=box(g,@"充电");
     near([ac[3] doubleValue],full?90:54);near([mac[3] doubleValue]+[cell[3] doubleValue],[ac[3] doubleValue]);
     assert([mac[3] doubleValue]>=(full?36:34)&&[cell[3] doubleValue]>=(full?16:14));
@@ -41,16 +41,16 @@ void PFTestFixedPowerLayout(void){
             double w=watts.doubleValue; BOOL batt=[state isEqual:@"battery"];
             NSDictionary *v=@{@"adapter":@(batt?0:w),@"system":watts,@"battery":@(batt?-w:0),
                @"chip":@(w*.45),@"display":@(w*.2),@"usb":@(w*.15),@"wifi":@(w*.012)};
-            for(int k=0;k<2;k++){BOOL paused=k==1;NSMutableDictionary *vv=[v mutableCopy];
-              if(paused)vv[@"cachedFrame"]=@1;
-              NSDictionary *d=render(p,state,vv,paused),*g=d[@"geometry"];
+            for(int k=0;k<2;k++){BOOL cached=k==1;NSMutableDictionary *vv=[v mutableCopy];
+              if(cached)vv[@"cachedFrame"]=@1;
+              NSDictionary *d=render(p,state,vv),*g=d[@"geometry"];
               NSString *input=batt?@"电池":[state isEqual:@"acOnly"]?@"交流电源":@"适配器";
               NSArray *a=box(g,input),*m=box(g,@"Mac");
               near([a[3] doubleValue],H);near([m[3] doubleValue],H);
               if(fixedMac){assert([m isEqual:fixedMac]&&[a isEqual:fixedInput]);}else{fixedMac=m;fixedInput=a;}
               assert(!g[@"nodes"][@"充电"]&&[d[@"centerReadout"] isEqual:PFCenterWatts(w)]);
               NSDictionary *r=ribbon(g,batt?@"电池→Mac":@"适配器→Mac");assert(r&&![r[@"dotted"] boolValue]);
-              if([state isEqual:@"dualUnresolved"]||paused)assert(![r[@"pulseEligible"] boolValue]);
+              if([state isEqual:@"dualUnresolved"]||cached)assert(![r[@"pulseEligible"] boolValue]);
               // Three visible subrails may be added/removed without moving the primary ports.
               if(wide){NSDictionary *chip=ribbon(g,@"Mac→芯片");assert(chip);
                 if(w>=2)near([chip[@"width"] doubleValue]/[r[@"width"] doubleValue],.45);}
@@ -61,7 +61,7 @@ void PFTestFixedPowerLayout(void){
     for(NSArray *pair in @[@[@30,@10],@[@60,@20],@[@10,@30],@[@80,@.14],@[@.14,@80]]){
         double adapter=[pair[0] doubleValue],bat=[pair[1] doubleValue],w=adapter+bat;
         NSDictionary *g=render(p,@"hybrid",@{@"adapter":@(adapter),@"system":@(w),@"battery":@(-bat),
-              @"chip":@(w*.3),@"display":@0,@"usb":@0,@"wifi":@0},NO)[@"geometry"];
+              @"chip":@(w*.3),@"display":@0,@"usb":@0,@"wifi":@0})[@"geometry"];
         NSArray *a=box(g,@"适配器"),*b=box(g,@"电池"),*m=box(g,@"Mac");
         near([a[3] doubleValue]+[b[3] doubleValue],H);near([m[3] doubleValue],H);
         if(center)assert([m isEqual:center]);else center=m;
@@ -77,15 +77,15 @@ void PFTestFixedPowerLayout(void){
         assert(aw>0&&bw>0&&aw<=[a[3] doubleValue]+.01&&bw<=[b[3] doubleValue]+.01);
         if(aw>1.01&&bw>1.01)near(aw/bw,adapter/bat);
     }
-    NSDictionary *g=render(p,@"chargePending",@{},NO)[@"geometry"];
+    NSDictionary *g=render(p,@"chargePending",@{})[@"geometry"];
     assert([ribbon(g,@"输入待确认")[@"dotted"] boolValue]);
     assert([ribbon(g,@"适配器→电池（功率待定）")[@"dotted"] boolValue]);
     assert(!ribbon(g,@"适配器→Mac")&&!ribbon(g,@"适配器→电池"));
     near([box(g,@"Mac")[3] doubleValue]+[box(g,@"充电")[3] doubleValue],H);
-    g=render(p,@"adapterUnknown",@{},NO)[@"geometry"];
+    g=render(p,@"adapterUnknown",@{})[@"geometry"];
     assert([ribbon(g,@"输入待确认")[@"dotted"] boolValue]&&!ribbon(g,@"适配器→Mac"));
     assert(ribbon(g,@"电池→Mac")&&![ribbon(g,@"电池→Mac")[@"dotted"] boolValue]);
-    g=render(p,@"idleOutputConflict",@{},NO)[@"geometry"];
+    g=render(p,@"idleOutputConflict",@{})[@"geometry"];
     if(wide){
         // 9 + 2 W measured against an 8 W total: both stay drawn in proportion, inside the Mac.
         NSDictionary *chip=ribbon(g,@"Mac→芯片"),*screen=ribbon(g,@"Mac→内屏");
@@ -96,7 +96,7 @@ void PFTestFixedPowerLayout(void){
         assert([ribbon(g,@"Mac→剩余未计量")[@"dotted"] boolValue]&&[ribbon(g,@"Mac→剩余未计量")[@"label"] isEqual:@"—"]);
     }
     for(NSArray *pair in @[@[@50,@49],@[@26,@2],@[@250,@220]]){
-        g=render(p,@"charging",@{@"adapter":pair[0],@"battery":pair[1],@"system":NSNull.null},NO)[@"geometry"];
+        g=render(p,@"charging",@{@"adapter":pair[0],@"battery":pair[1],@"system":NSNull.null})[@"geometry"];
         assert(!ribbon(g,@"适配器→Mac")&&!ribbon(g,@"适配器→电池"));
         NSDictionary *q=ribbon(g,@"适配器→电池（功率待定）");assert(q&&[q[@"dotted"] boolValue]&&![q[@"pulseEligible"] boolValue]);
         assert([q[@"label"] isEqual:PFRibbonWatts([pair[1] doubleValue])]);
@@ -107,27 +107,27 @@ void PFTestFixedPowerLayout(void){
     }
     for(NSNumber *cell in @[@50,@49.995]){
         g=render(p,@"charging",@{@"adapter":@50,@"battery":cell,@"system":@.02,
-              @"chip":@.01,@"display":@0},NO)[@"geometry"];
+              @"chip":@.01,@"display":@0})[@"geometry"];
         assert(!ribbon(g,@"适配器→Mac")&&!ribbon(g,@"适配器→电池"));
         NSDictionary *q=ribbon(g,@"适配器→电池（功率待定）");
         assert(q&&[q[@"dotted"] boolValue]&&[q[@"label"] isEqual:PFRibbonWatts(cell.doubleValue)]);
         assert(![q[@"pulseEligible"] boolValue]&&[q[@"width"] doubleValue]<=1);
     }
-    g=render(p,@"charging",@{@"adapter":@40,@"battery":@40,@"system":@0,@"chip":@0,@"display":@0},NO)[@"geometry"];
+    g=render(p,@"charging",@{@"adapter":@40,@"battery":@40,@"system":@0,@"chip":@0,@"display":@0})[@"geometry"];
     assert(!ribbon(g,@"适配器→Mac")&&!ribbon(g,@"输入待确认")&&ribbon(g,@"适配器→电池"));
     assert(![ribbon(g,@"适配器→电池")[@"dotted"] boolValue]);
     near([ribbon(g,@"适配器→电池")[@"width"] doubleValue],[box(g,@"充电")[3] doubleValue]);
-    g=render(p,@"hybrid",@{@"adapter":@0,@"battery":@(-22),@"system":@22,@"chip":@10,@"display":@0,@"usb":@0,@"wifi":@0},NO)[@"geometry"];
+    g=render(p,@"hybrid",@{@"adapter":@0,@"battery":@(-22),@"system":@22,@"chip":@10,@"display":@0,@"usb":@0,@"wifi":@0})[@"geometry"];
     assert(!ribbon(g,@"适配器→Mac")&&ribbon(g,@"电池→Mac"));
     near([box(g,@"电池")[3] doubleValue],H);near([box(g,@"Mac")[3] doubleValue],H);
     assert([box(g,@"适配器")[1] doubleValue]+[box(g,@"适配器")[3] doubleValue]<[box(g,@"电池")[1] doubleValue]);
     g=render(p,@"dualAdapter",@{@"adapter":@.006,@"battery":@(-4),@"system":@4.006,
-        @"chip":@2,@"display":@0,@"usb":@0,@"wifi":@0},NO)[@"geometry"];
+        @"chip":@2,@"display":@0,@"usb":@0,@"wifi":@0})[@"geometry"];
     NSArray *parked=box(g,@"适配器"),*supply=box(g,@"电池");
     assert(!ribbon(g,@"适配器→Mac")&&ribbon(g,@"电池→Mac"));
     near([parked[1] doubleValue]-[supply[1] doubleValue]-[supply[3] doubleValue],wide?7:5);
     g=render(p,@"hybrid",@{@"adapter":@1.85,@"battery":@(-.15),@"system":@2,
-        @"chip":@.50,@"display":@.16,@"usb":@.02,@"wifi":@.01},NO)[@"geometry"];
+        @"chip":@.50,@"display":@.16,@"usb":@.02,@"wifi":@.01})[@"geometry"];
     if(wide){
         NSArray *battery=box(g,@"电池"),*adapter=box(g,@"适配器"),*chip=box(g,@"芯片"),*other=box(g,@"剩余未计量");
         near([battery[1] doubleValue],[chip[1] doubleValue]);
@@ -135,7 +135,7 @@ void PFTestFixedPowerLayout(void){
         near([battery[3] doubleValue]+[adapter[3] doubleValue],H);
     }
     g=render(p,@"charging",@{@"adapter":@48,@"battery":@44,@"system":@4,@"chip":@3,
-        @"display":@.20,@"usb":@0,@"wifi":@0},NO)[@"geometry"];
+        @"display":@.20,@"usb":@0,@"wifi":@0})[@"geometry"];
     if(wide){
         NSArray *upper=box(g,@"芯片"),*mac=box(g,@"Mac");
         NSDictionary *wire=ribbon(g,@"Mac→芯片");
@@ -146,7 +146,7 @@ void PFTestFixedPowerLayout(void){
     // The positions probed by PFPanel are the actual SwiftUI caption
     // centres. Preserve a truly horizontal route, while a dense chart
     // keeps its live labels on or just beside their particular flow.
-    render(p,@"idle",@{@"adapter":@40,@"system":@40,@"battery":@0,@"chip":@22,@"display":@4},NO);
+    render(p,@"idle",@{@"adapter":@40,@"system":@40,@"battery":@0,@"chip":@22,@"display":@4});
     NSDictionary *items=[p animationProbe][@"items"];
     NSDictionary *horizontal=items[@"band/适配器→Mac"];
     assert([horizontal[@"labelVisible"] boolValue]);
@@ -154,7 +154,7 @@ void PFTestFixedPowerLayout(void){
          ([horizontal[@"start"][0] doubleValue]+[horizontal[@"end"][0] doubleValue])*0.5);
     near([horizontal[@"renderedLabelPoint"][1] doubleValue],[horizontal[@"labelTrueMidY"] doubleValue]);
     render(p,@"charging",@{@"adapter":@48,@"battery":@44,@"system":@4,@"chip":@2.30,
-                       @"display":@.31,@"usb":@.21,@"wifi":@.21},NO);
+                       @"display":@.31,@"usb":@.21,@"wifi":@.21});
     items=[p animationProbe][@"items"];
     NSMutableArray *outputLabels=[NSMutableArray new];
     for(NSString *key in items){
@@ -175,11 +175,11 @@ void PFTestFixedPowerLayout(void){
         for(NSUInteger i=1;i<outputLabels.count;i++)
             assert([outputLabels[i] doubleValue]-[outputLabels[i-1] doubleValue]>=10.49);
     } else assert(outputLabels.count==0);
-    render(p,@"reference2",@{},NO);
+    render(p,@"reference2",@{});
     items=[p animationProbe][@"items"];
     for(NSDictionary *entry in items.allValues)
         if([entry[@"labelVisible"] boolValue])assert([entry[@"labelLegacy"] boolValue]);
     }
  }
- puts("Fixed ports: live PFPanel in both widths and sizes; six single-source states, mixed source share/minimums, pause/cache, charging seam and unsettled telemetry passed");
+ puts("Fixed ports: live PFPanel in both widths and sizes; six single-source states, mixed source share/minimums, cached readings, charging seam and unsettled telemetry passed");
 }

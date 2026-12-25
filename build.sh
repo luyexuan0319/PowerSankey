@@ -26,7 +26,7 @@ executables=()
 for arch in "${architectures[@]}"; do
     obj="$stage/$arch"
     mkdir -p "$obj"
-    for file in Localization Sampler PowerFlow GlassPanel StatusGlyph main; do
+    for file in Localization Sampler PowerFlow GlassPanel StatusGlyph UpdateChecker main; do
         /usr/bin/xcrun --sdk macosx clang -arch "$arch" -isysroot "$sdk" -mmacosx-version-min=12.0 \
           -std=gnu17 -fobjc-arc -fmodules -O2 -Wall -Wextra -c "Sources/$file.m" -o "$obj/$file.o"
     done

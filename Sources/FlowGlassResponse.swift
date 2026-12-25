@@ -42,15 +42,24 @@ struct GlassResponseCue: Identifiable {
     let seamX:CGFloat
     let frame:CGRect
     let mask:Path
+    var visibility:Double=1
 
     var receiving:Bool {role != .input}
     var peakAt:Double {
         beginsAt+(receiving ? FlowGlassEnvelope.send+FlowGlassEnvelope.settle:FlowGlassEnvelope.build)
     }
-    var endsAt:Double {beginsAt+FlowGlassEnvelope.duration}
+    var endsAt:Double {min(beginsAt+FlowGlassEnvelope.duration,FlowStageTiming.active)}
     func amount(at seconds:Double)->Double {
+        guard seconds<endsAt else{return 0}
         let age=seconds-beginsAt
-        return receiving ? FlowGlassEnvelope.receiver(age):FlowGlassEnvelope.source(age)
+        if !receiving {return FlowGlassEnvelope.source(age)}
+        // A reversing outlet can meet the wave just a few frames late.
+        // Preserve its contact and peak, fitting only the fade before rest.
+        if endsAt<beginsAt+FlowGlassEnvelope.duration && seconds>peakAt {
+            let remaining=(endsAt-seconds)/(endsAt-peakAt)
+            return visibility*FlowGlassEnvelope.source(FlowGlassEnvelope.build*remaining)
+        }
+        return visibility*FlowGlassEnvelope.receiver(age)
     }
 }
 

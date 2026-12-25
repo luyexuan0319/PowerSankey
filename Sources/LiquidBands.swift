@@ -114,6 +114,7 @@ private struct GlassItem: Identifiable, Sendable {
     let exactForkWidth:Bool
     let sharedOutletAllowed:Bool
     var pulseEligible: Bool { pulseRoute != .none }
+    var pulseVisibility:Double=1
 
     init?(band raw: [String: Any]) {
         guard let key=raw["key"] as? String,
@@ -172,10 +173,10 @@ private struct GlassItem: Identifiable, Sendable {
 
     // A just-confirmed route can grow out of the real seam between the two
     // surviving paths, with zero initial width/height and no active pulse.
-    init(collapsing n:GlassItem,sourceY:CGFloat,terminalY:CGFloat) {
-        id=n.id;start=CGPoint(x:n.start.x,y:sourceY);end=CGPoint(x:n.end.x,y:terminalY)
+    init(collapsing n:GlassItem,sourceY:CGFloat,terminalY:CGFloat,edge:CGFloat?=nil) {
+        id=n.id;start=CGPoint(x:edge ?? n.start.x,y:sourceY);end=CGPoint(x:edge ?? n.end.x,y:terminalY)
         let y=min(sourceY,terminalY)
-        frame=CGRect(x:n.frame.minX,y:y,width:n.frame.width,height:abs(sourceY-terminalY))
+        frame=CGRect(x:edge ?? n.frame.minX,y:y,width:edge==nil ? n.frame.width:0,height:abs(sourceY-terminalY))
         thickness=0;labelY=n.labelY;legacyLabelPlacement=n.legacyLabelPlacement;formingOptional=true
         label=n.label;showLabel=false;dotted=false;tintValues=n.tintValues
         profile=n.profile;interactive=false;isBand=n.isBand;pulseRoute = .none
@@ -799,6 +800,8 @@ private struct FlowGraphPlan {
     let transit:FlowTransitGeometry
     let nodes:[GlassResponseCue]
     let hubMask:GlassItem?
+    let hubShift:CGFloat
+    let outletShift:CGFloat
     static func proposedTransit(_ items:[GlassItem])->FlowTransitGeometry? {
         let bands=items.filter(\.pulseEligible)
         guard let first=bands.first(where:{$0.pulseRoute == .source}) else{return nil}
@@ -816,12 +819,14 @@ private struct FlowGraphPlan {
         let sources=(packet==nil ? all:bands).filter{$0.pulseRoute == .source}
         let nodeMap=Dictionary(uniqueKeysWithValues:items.filter{!$0.isBand}.map{(String($0.id.dropFirst(5)),$0)})
         self.transit=transit
+        self.hubShift=packet?.hubShift ?? 0
+        self.outletShift=packet?.outletShift ?? 0
         self.bands=bands
         self.hubMask=bands.contains{$0.pulseRoute == .source} ? nodeMap["Mac"]:nil
         var map:[String:GlassResponseCue]=[:]
         func register(_ key:String,_ role:GlassResponseCue.Role,_ when:Double,seamX:CGFloat,handoff:Double?=nil) {
             guard let item=nodeMap[key],map[key].map({$0.beginsAt>when}) ?? true else{return}
-            map[key]=GlassResponseCue(id:key,role:role,beginsAt:when,handsOffAt:handoff,seamX:seamX,frame:item.frame,mask:glassPath(item))
+            map[key]=GlassResponseCue(id:key,role:role,beginsAt:when,handsOffAt:handoff,seamX:seamX,frame:item.frame,mask:glassPath(item),visibility:item.pulseVisibility)
         }
         for source in sources{
             guard let key=source.pulseNodeID,let node=items.first(where:{!$0.isBand && $0.pulseNodeID == key}) else{continue}
@@ -830,12 +835,9 @@ private struct FlowGraphPlan {
                      handoff-FlowGlassEnvelope.build-FlowGlassEnvelope.settle,seamX:source.start.x,handoff:handoff)
         }
         for band in bands {
-            guard let sink=band.pulseSink,nodeMap[sink] != nil else{continue}
-            // The public version registered reception from the same
-            // optical shoulder at the ribbon endpoint as its mirror.
+            guard let sink=band.pulseSink,nodeMap[sink] != nil,
+                  let arrival=packet?.arrivals[band.id] else{continue}
             let seam=band.end.x
-            let arrival=transit.arrives(at:seam)
-            guard arrival+FlowGlassEnvelope.duration < FlowStageTiming.active else{continue}
             switch band.pulseRoute {
             case .load: register(sink,.consumer,arrival,seamX:seam)
             case .charge: register(sink,.chargingBattery,arrival,seamX:seam)
@@ -863,7 +865,7 @@ private struct TransmissionSweepPainter {
     private let leaf = SIMD3<Double>(0.74,0.87,0.81)
 
 
-        private func light(_ item:GlassItem,x:CGFloat)->(SIMD3<Double>,Double) {
+    private func light(_ item:GlassItem,x:CGFloat)->(SIMD3<Double>,Double) {
         let flow=plan.transit
         let incoming=FlowStageTiming.smooth((x-flow.leading)/max(1,flow.hub-flow.leading))
         let outgoing=FlowStageTiming.smooth((x-flow.hub)/max(1,flow.trailing-flow.hub))
@@ -878,13 +880,21 @@ private struct TransmissionSweepPainter {
         }
     }
     private func fillSweep(in path:Path,bounds:CGRect,x:CGFloat,color:SIMD3<Double>,weight:Double,
-                           sourceOutput:Bool=false,context:CGContext) {
-        let width=plan.transit.width
+                           band:GlassItem?=nil,context:CGContext) {
+        // The outlet shares the moving Mac's departure edge. Compress the
+        // travelling profile with that span while preserving its arrival.
+        var x=x+plan.hubShift, width=plan.transit.width
+        if let output=band, output.profile=="output", plan.hubShift>0 {
+            let span=output.end.x-output.start.x
+            let scale=span/(span+plan.hubShift-plan.outletShift)
+            x=output.start.x+(x-output.start.x)*scale
+            width*=scale
+        }
         guard x>=bounds.minX-width*0.5,x<=bounds.maxX+width*0.5 else{return}
         // The first transmitted band uses the public v1.0.1 optical
         // amplitude. Preserve the current sweep across Mac and its outputs.
-        let nativeAlpha=(appearance == .dark ? 0.39:0.32)*weight*(sourceOutput ? 1:1.18)
-        let stops:[(CGFloat,Double)]=[(0,0),(0.17,0.15),(0.34,0.57),(0.51,1),(0.67,0.59),(0.84,0.16),(1,0)]
+        let nativeAlpha=(appearance == .dark ? 0.39:0.32)*weight*(band?.profile=="input" ? 1:1.18)*(band?.pulseVisibility ?? 1)
+        let stops:[(CGFloat,Double)]=[(0,0),(0.17,0.15),(0.34,0.57),(FlowStageTiming.crestStop,1),(0.67,0.59),(0.84,0.16),(1,0)]
         // Vertical brightness ridge; only translate along x, never tilt.
         let y=bounds.midY,half=width*0.5
         drawOpticalGradient(context,path:path,from:CGPoint(x:x-half,y:y),to:CGPoint(x:x+half,y:y),
@@ -900,7 +910,7 @@ private struct TransmissionSweepPainter {
             let total=admitted.reduce(0.0){$0+Double($1.thickness)}
             let color=admitted.reduce(SIMD3<Double>.zero){$0+light($1,x:x).0*(Double($1.thickness)/total)}
             let weight=admitted.reduce(0.0){$0+light($1,x:x).1*(Double($1.thickness)/total)}
-            fillSweep(in:mask,bounds:r,x:x,color:color,weight:weight,sourceOutput:fork.entry,context:context)
+            fillSweep(in:mask,bounds:r,x:x,color:color,weight:weight,band:admitted[0],context:context)
             return
         }
         // Mid-round output insertion is deliberately dark until the next emission.
@@ -919,11 +929,11 @@ private struct TransmissionSweepPainter {
             var admittedMask=admittedSlice(admitted[0])
             for band in admitted.dropFirst() {admittedMask=admittedMask.union(admittedSlice(band))}
             let (color,weight)=light(admitted[0],x:x)
-            fillSweep(in:admittedMask,bounds:r,x:x,color:color,weight:weight,sourceOutput:fork.entry,context:context)
+            fillSweep(in:admittedMask,bounds:r,x:x,color:color,weight:weight,band:admitted[0],context:context)
         } else {
             for band in admitted {
                 let (color,weight)=light(band,x:x)
-                fillSweep(in:admittedSlice(band),bounds:band.frame,x:x,color:color,weight:weight,sourceOutput:fork.entry,context:context)
+                fillSweep(in:admittedSlice(band),bounds:band.frame,x:x,color:color,weight:weight,band:band,context:context)
             }
         }
     }
@@ -936,8 +946,7 @@ private struct TransmissionSweepPainter {
         }
         for band in plan.bands where !grouped.contains(band.id) {
             let (color,weight)=light(band,x:x)
-            fillSweep(in:glassPath(band),bounds:band.frame,x:x,color:color,weight:weight,
-                      sourceOutput:band.pulseRoute == .source || band.pulseRoute == .charge,context:context)
+            fillSweep(in:glassPath(band),bounds:band.frame,x:x,color:color,weight:weight,band:band,context:context)
         }
         if let hub=plan.hubMask {
             fillSweep(in:glassPath(hub),bounds:hub.frame,x:x,color:steel,weight:0.65,context:context)
@@ -1062,6 +1071,7 @@ private struct GraphLightingEffects: View {
 @MainActor private final class ChartGlass: ObservableObject {
     @Published var items: [GlassItem] = []
     var labelPoints:[String:CGPoint]=[:]
+    var outputOpacity:CGFloat=1
     @Published var rollEnabled=false
     @Published var numberContext=0
     var balance=BalanceReadoutState()
@@ -1148,6 +1158,7 @@ private struct StreamChart: View {
                         } else {WattText(item.label,enabled:glass.rollEnabled && !item.dotted,format:glass.presentation)}
                     }
                         .id([glass.presentation.revision,glass.numberContext]).transition(.identity)
+                        .opacity(item.profile=="output" ? Double(glass.outputOpacity):1)
                         .font(.system(size:item.dotted ? 10:10.6,weight:.semibold))
                         .lineLimit(1)
                         .foregroundStyle(.primary)
@@ -1180,7 +1191,8 @@ public final class PFLiquidBandView:NSView {
     private var eligibleCount=0
     private var sourceCount=0
     private var sourceSignature:String?
-    private var eligibleRoutes=Set<String>()
+    private var pulsePaths=FlowPulsePaths()
+    private var foldedLoads=Set<String>()
     private var proposedTransit:FlowTransitGeometry?
     private var pulseAccessibilityObserver:NSObjectProtocol?
     private var pulseWindowObservers:[NSObjectProtocol]=[]
@@ -1233,7 +1245,7 @@ public final class PFLiquidBandView:NSView {
     private func updatePulse() {
         let allowed=pulseEnabled && sourceCount>0 && !reduceMotion &&
             window?.isVisible==true && window?.occlusionState.contains(.visible)==true
-        sourcePulse.update(source:allowed ? sourceSignature:nil,routes:eligibleRoutes,transit:proposedTransit)
+        sourcePulse.update(source:allowed ? sourceSignature:nil,paths:pulsePaths,transit:proposedTransit)
     }
     @objc(setPulseEnabled:) public func setPulseEnabled(_ enabled:Bool) {
         pulseEnabled=enabled;updatePulse()
@@ -1245,7 +1257,8 @@ public final class PFLiquidBandView:NSView {
         var result:[String:Any]=[
             "enabled":pulseEnabled,"active":elapsed != nil,"phase":elapsed.map{$0 / FlowStageTiming.active} ?? -1,
             "elapsed":elapsed ?? -1,"eligibleCount":eligibleCount,"sourceCount":sourceCount,"reduced":reduceMotion,"cycles":sourcePulse.cycles,
-            "admittedRoutes":sourcePulse.packet?.routes.sorted().map{String($0.dropFirst(5))} ?? [],
+            "admittedRoutes":plan?.bands.map{String($0.id.dropFirst(5))}.sorted() ?? [],
+            "measuredRoutes":pulsePaths.routes.sorted().map{String($0.dropFirst(5))},
             "packetEmitted":sourcePulse.packet != nil,
             "hubMask":plan?.hubMask.map{[$0.frame.minX,$0.frame.maxX]} ?? [],
             "sweepWidth":plan?.transit.width ?? 0,
@@ -1263,19 +1276,133 @@ public final class PFLiquidBandView:NSView {
     private func publish(_ items:[GlassItem],positions:[String:CGPoint]) {
         glass.labelPoints=positions
         glass.items=items
-        eligibleRoutes=Set(items.filter(\.pulseEligible).map(\.id))
-        eligibleCount=eligibleRoutes.count
+        var paths=FlowPulsePaths()
+        for item in items where item.pulseEligible {
+            paths.routes.insert(item.id)
+            if item.pulseRoute == .source {paths.inlet=item.end.x}
+            if item.pulseRoute == .charge {paths.chargingPath=item.id}
+            if item.pulseSink != nil {paths.receiverEdges[item.id]=item.end.x}
+        }
+        eligibleCount=paths.routes.count
+        paths.routes.formUnion(disclosure?.loads ?? foldedLoads)
+        pulsePaths=paths
         let inputs=items.compactMap(\.pulseSourceIdentity).sorted()
         sourceCount=inputs.count
         sourceSignature=inputs.isEmpty ? nil:inputs.joined(separator:"|")
         proposedTransit=FlowGraphPlan.proposedTransit(items)
         updatePulse()
-        let rects=Dictionary(uniqueKeysWithValues:items.filter { !$0.isBand && !$0.formingOptional }.map{ i in
+        var rects=Dictionary(uniqueKeysWithValues:items.filter { !$0.isBand && !$0.formingOptional }.map{ i in
             (String(i.id.dropFirst(5)),[i.frame.origin.x,i.frame.origin.y,i.frame.width,i.frame.height].map { NSNumber(value:Double($0)) })
         })
+        // The text is easier to hit than a thin branch. Keep each target on
+        // its own side of the midpoint between adjacent visible readings.
+        let labels=items.filter { $0.showLabel && !$0.label.isEmpty && positions[$0.id] != nil &&
+            ($0.profile != "output" || glass.outputOpacity >= 0.8) }
+        for item in labels {
+            guard let point=positions[item.id] else {continue}
+            let center=RibbonLabelPlacement.textPosition(point,item:item)
+            var halfHeight:CGFloat=11
+            for other in labels where other.profile==item.profile && other.id != item.id {
+                guard let p=positions[other.id] else {continue}
+                let y=RibbonLabelPlacement.textPosition(p,item:other).y
+                halfHeight=min(halfHeight,abs(y-center.y)/2)
+            }
+            let halfWidth=min(35,center.x-item.start.x,item.end.x-center.x)
+            if halfWidth>0 && halfHeight>0 {
+                rects[item.id]=[center.x-halfWidth,center.y-halfHeight,2*halfWidth,2*halfHeight].map{NSNumber(value:Double($0))}
+            }
+        }
         didMoveNodes?(rects)
     }
-    private func easedGeometry(_ x:Double)->CGFloat {
+    // Freeze the two actual layouts for one disclosure. In particular, charging
+    // and dual-source machines do not share a fixed centre or inlet thickness.
+    private struct Disclosure {
+        let compact: [String:GlassItem]
+        let expanded: [GlassItem]
+        let loads: Set<String>
+        let smallLabels, fullLabels: [String:CGPoint]
+        let outlet: CGPoint
+    }
+    private var disclosure: Disclosure?
+
+    @objc(prepareCompact:nodes:height:expanded:nodes:height:opening:)
+    public func prepareDisclosure(_ small:[[String:Any]], smallNodes:[[String:Any]], smallHeight:CGFloat,
+                                  full:[[String:Any]], fullNodes:[[String:Any]], fullHeight:CGFloat, opening:Bool) {
+        var a=small.compactMap(GlassItem.init(band:))+smallNodes.compactMap(GlassItem.init(node:))
+        var b=full.compactMap(GlassItem.init(band:))+fullNodes.compactMap(GlassItem.init(node:))
+        var smallLabels=RibbonLabelPlacement.plan(a,height:smallHeight)
+        var fullLabels=RibbonLabelPlacement.plan(b,height:fullHeight)
+        // If a sensor-driven reflow is still running, depart from its visible
+        // frame. Never let the sampling timer and the disclosure race.
+        if timer != nil {
+            let current=opening ? a:b
+            if current.map(\.id)==glass.items.map(\.id) && !glass.items.contains(where: \.formingOptional) {
+                if opening {a=glass.items;smallLabels=glass.labelPoints}
+                else {b=glass.items;fullLabels=glass.labelPoints}
+            }
+        }
+        timer?.invalidate();timer=nil;progress=1;optionalReflow=false;waitingOutputs=[]
+        guard let mac=a.first(where:{$0.id=="node/Mac"}) else {return}
+        disclosure=Disclosure(compact:Dictionary(uniqueKeysWithValues:a.map{($0.id,$0)}),
+                              expanded:b,loads:Set(b.filter{$0.pulseEligible && $0.profile=="output"}.map(\.id)),
+                              smallLabels:smallLabels,fullLabels:fullLabels,
+                              outlet:CGPoint(x:mac.frame.maxX,y:mac.frame.midY))
+        glass.rollEnabled=false
+        glass.balance.update(b.first{$0.id==GlassItem.balanceID}?.label ?? "—",
+                             routeRevision:balanceRouteRevision,allowsRolling:false,separator:glass.presentation.separator)
+    }
+    @objc(showDisclosure:)
+    public func showDisclosure(_ amount:CGFloat) {
+        guard let plan=disclosure else {return}
+        var positions:[String:CGPoint]=[:]
+        // All new branches share a seam on the right edge of the compact Mac.
+        // Endpoint interpolation keeps the original forks joined throughout.
+        let firstContour:CGFloat=0.035
+        let visibility=FlowStageTiming.smooth((amount-firstContour)/(0.70-firstContour))
+        let moved=plan.expanded.compactMap { target -> GlassItem? in
+            let existing=plan.compact[target.id]
+            if existing==nil && amount<firstContour {return nil}
+            let old=existing ?? GlassItem(collapsing:target,sourceY:plan.outlet.y,
+                                         terminalY:plan.outlet.y,edge:plan.outlet.x)
+            if let b=plan.fullLabels[target.id] {
+                let a=plan.smallLabels[target.id] ?? plan.outlet
+                positions[target.id]=CGPoint(x:a.x+(b.x-a.x)*amount,y:a.y+(b.y-a.y)*amount)
+            }
+            var item=GlassItem(toward:target,from:old,t:amount)
+            // Only folding outlets fade, from their first visible contour
+            // until the corresponding glyph reaches full opacity.
+            if existing==nil {item.pulseVisibility=visibility}
+            return item
+        }
+        // Do not squeeze labels into the narrow gap as the Mac moves.
+        glass.outputOpacity=Self.easedGeometry(Double((amount-0.52)/0.38))
+        publish(moved,positions:positions)
+    }
+    @objc public func endDisclosure() {
+        disclosure=nil
+        glass.outputOpacity=1
+    }
+    @objc(disclosureAmount:opening:)
+    public static func disclosureAmount(_ phase:Double,opening:Bool)->CGFloat {
+        // Closing counts phase down. Mirror both time and distance to keep the same ease-out.
+        let distance = FlowStageTiming.revealDestinations(opening ? phase : 1 - phase)
+        return CGFloat(opening ? distance : 1 - distance)
+    }
+
+    // Only needed on a reversal. Both curves are monotonic from compact to
+    // expanded, but the same position occurs at different times on each.
+    @objc(disclosurePhaseForAmount:opening:)
+    public static func disclosurePhase(for amount:CGFloat,opening:Bool)->Double {
+        if amount<=0 || amount>=1 {return Double(amount)}
+        var lo=0.0,hi=1.0
+        for _ in 0..<20 {
+            let mid=(lo+hi)/2
+            if disclosureAmount(mid,opening:opening)<amount {lo=mid} else {hi=mid}
+        }
+        return (lo+hi)/2
+    }
+    @objc(easedGeometry:)
+    public static func easedGeometry(_ x:Double)->CGFloat {
         let f=max(0,min(1,x))
         // Quintic ease-in-out is flat in both velocity and acceleration at rest.
         return CGFloat(f*f*f*(10+f*(-15+6*f)))
@@ -1284,7 +1411,7 @@ public final class PFLiquidBandView:NSView {
         "band/Mac→USB","band/Mac→Wi-Fi","node/USB 外供","node/Wi-Fi"
     ]
     private func publishReflow(_ phase:Double){
-        let smooth=easedGeometry(phase)
+        let smooth=Self.easedGeometry(phase)
         // A newcomer starts at zero width; show its real developing
         // contour while the neighboring cards make room, but wait until
         // nearly settled to display its label, icon, and hit target.
@@ -1339,8 +1466,9 @@ public final class PFLiquidBandView:NSView {
         glass.presentation=PowerWattFormat(separator:decimal,revision:revision)
     }
     @objc public private(set) var balanceRouteRevision=0
-    @objc(setStreams:nodes:animated:)
-    public func setStreams(_ payload:[[String:Any]],nodes:[[String:Any]],animated:Bool) {
+    @objc(setStreams:nodes:foldedLoads:animated:)
+    public func setStreams(_ payload:[[String:Any]],nodes:[[String:Any]],foldedLoads:[String],animated:Bool) {
+        self.foldedLoads=Set(foldedLoads.map{"band/"+$0})
         let next=payload.compactMap(GlassItem.init(band:))+nodes.compactMap(GlassItem.init(node:))
         let visible=glass.items
         func signature(_ item:GlassItem)->String {item.id+(item.dotted ? "/unknown":"/known")}
@@ -1434,7 +1562,7 @@ public final class PFLiquidBandView:NSView {
             return ($0.id,row)
         })
         let balance=glass.items.first{$0.id==GlassItem.balanceID}
-        return ["phase":progress,"items":rows,"transitions":transitions,"retargets":retargets,"reduceMotion":reduceMotion,
+        return ["disclosing":disclosure != nil,"outputOpacity":glass.outputOpacity,"phase":progress,"items":rows,"transitions":transitions,"retargets":retargets,"reduceMotion":reduceMotion,
                 "balanceReadout":["label":glass.balance.text,"replacementEpoch":glass.balance.epoch,"routeRevision":balanceRouteRevision],
                 "balanceBandCenter":balance.map{[($0.start.x+$0.end.x)*0.5,$0.labelY]} ?? []]
     }

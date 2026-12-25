@@ -14,6 +14,10 @@ source=(base/'Sources/GlassPanel.m').read_text()
 # Only code that names an icon; dictionary keys such as "left" are also symbol names.
 icons=source[source.index('static NSString *railIcon('):source.index('static NSView *glass(')]
 icons+="\n".join(l for l in source.splitlines() if re.search(r'SystemSymbolName:|\bsym\(|NSString \*image=',l))
+# Only the values of the action-to-symbol map name SF Symbols.
+menu=source.split('NSDictionary *icons=@{',1)[1].split('};',1)[0]
+icons+=" "+re.sub(r'@"[a-z]+"\s*:',"",menu)
+icons+=source.split('static NSString *PFBatterySymbol(',1)[1].split('}',1)[0]
 used=set(re.findall(r'@"([a-z0-9.]+)"',icons))
 unknown=used-catalog['symbols'].keys()
 assert not unknown,unknown

@@ -7,7 +7,10 @@ PowerSankey is a read-only macOS menu bar app that visualizes live power distrib
 ## Features
 
 - Live power flow, including battery charging and discharging and multiple available inputs.
+- Click the Mac or the chevron to show or hide individual loads. The transition respects Reduce Motion.
+- Click the battery, a power source, or a component to see its details below the diagram.
 - Measured component breakdown and an explicitly unmetered balance when separate sensor readings are unavailable.
+- The gear opens language selection, Open at Login (macOS 13 or later), and update checks.
 - Localized English, Simplified Chinese, and Traditional Chinese interfaces.
 - A monochrome menu bar icon that follows the system appearance.
 
@@ -16,6 +19,12 @@ PowerSankey is a read-only macOS menu bar app that visualizes live power distrib
 Download the notarized macOS ZIP from the [latest release](https://github.com/luyexuan0319/PowerSankey/releases/latest). Unzip it, move `PowerSankey.app` into Applications, open it, and click its menu bar icon.
 
 The app supports macOS 12 Monterey or later. Native Liquid Glass requires macOS 26 or later. The release includes both Apple silicon and Intel architectures; Apple silicon has been tested, but Intel hardware has not been tested.
+
+## Updates
+
+Starting with v1.1.0, PowerSankey checks the latest public GitHub release at launch and when you open the panel. Successful checks are cached for 24 hours. You can also choose **Check for Updates** under the gear. The check sends no power readings to GitHub.
+
+A dot on the gear means an update is available. Click **Download Update** to download the notarized app directly. PowerSankey checks the SHA-256 digest, Developer ID signature, Gatekeeper assessment, and release version before showing the extracted app in Finder. Quit the old app, drag the new app onto the Applications shortcut, choose Replace, and reopen it. The download leaves the installed copy untouched.
 
 ## Build from source
 
@@ -35,7 +44,7 @@ The app is created at `dist/PowerSankey.app`. Omit `--universal` to build for th
 ./test.sh
 ```
 
-The standalone regression tests cover power calculations, flow layout, visibility, localization, and animation envelopes. Neither script opens the menu bar app.
+The standalone regression tests cover power calculations, flow layout, visibility, localization, animation timing, and update checks with simulated network responses. Neither script opens the menu bar app.
 
 ## Source layout
 
@@ -44,7 +53,7 @@ The standalone regression tests cover power calculations, flow layout, visibilit
 - `Tests/`: standalone regression tests.
 - `build.sh` and `test.sh`: build and test entry points.
 
-The main branch contains the source of the published v1.0.2 release. For that exact release, use the separately uploaded [PowerSankey-1.0.2-Source.zip](https://github.com/luyexuan0319/PowerSankey/releases/download/v1.0.2/PowerSankey-1.0.2-Source.zip). GitHub's automatically generated archives for older tags may contain only the earlier repository snapshot.
+The main branch contains the source of [v1.1.0](https://github.com/luyexuan0319/PowerSankey/releases/tag/v1.1.0). For v1.0.2, use the separately uploaded [PowerSankey-1.0.2-Source.zip](https://github.com/luyexuan0319/PowerSankey/releases/download/v1.0.2/PowerSankey-1.0.2-Source.zip). GitHub's automatically generated archives for older tags may contain only the earlier repository snapshot.
 
 ## License
 

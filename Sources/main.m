@@ -53,16 +53,17 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
     EventHotKeyRef _escapeKey;
     EventHandlerRef _escapeHandler;
     PFPanel *_panel;
+    PFUpdateChecker *_updates;
     dispatch_queue_t _worker;
     PFSampler *_sampler;
-    NSDictionary *_last,*_lastComplete,*_held; // _held: what the user paused on
+    NSDictionary *_last,*_lastComplete;
     double _startedAt;
     BOOL _waitingFirst,_warmQueued,_warmNeeded,_alignmentQueued;
     NSTimer *_timer;
     dispatch_source_t _trace;
     NSString *_demo;
     NSUInteger _generation;
-    BOOL _paused,_inFlight;
+    BOOL _inFlight;
     CGFloat _panelWidth;
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -78,7 +79,6 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
     _panel=[[PFPanel alloc] initWithFrame:NSMakeRect(0,0,_panelWidth,PFPanelHeight)];
     __weak typeof(self) weakSelf=self;
     _panel.chooseDemo=^(NSString *key) { [weakSelf choose:key]; };
-    _panel.togglePause=^{ [weakSelf pause]; };
     _panel.quitApp=^{ [NSApp terminate:nil]; };
     _panel.languageChanged=^{ [weakSelf refreshStatusCopy]; };
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(localeChanged:) name:NSCurrentLocaleDidChangeNotification object:nil];
@@ -105,6 +105,15 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
     _panel.expanded=![NSUserDefaults.standardUserDefaults boolForKey:PFCollapsedKey];
     _panel.expansionChanged=^(BOOL expanded){[NSUserDefaults.standardUserDefaults setBool:!expanded forKey:PFCollapsedKey];};
     _panel.toggleLogin=^{[weakSelf toggleLogin];};
+    NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"PFReleaseVersion"];
+    _updates=[[PFUpdateChecker alloc] initWithVersion:version defaults:NSUserDefaults.standardUserDefaults];
+    __weak PFPanel *panel=_panel;
+    _updates.changed=^(PFUpdateStatus status,NSString *number){[panel setUpdateStatus:status version:number];};
+    _updates.reveal=^(NSURL *app){[NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[app]];};
+    __weak PFUpdateChecker *updates=_updates;
+    _panel.updateAction=^{[updates performAction];};
+    [_panel setUpdateStatus:PFUpdateIdle version:version];
+    [_updates checkIfNeeded];
     [self render];
     if(![NSUserDefaults.standardUserDefaults boolForKey:PFWelcomedKey])
         // Let the status item settle first, so the panel opens beneath it.
@@ -282,9 +291,7 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
     [_panel setPulseDisplayed:NO];
     [_popup orderOut:nil];
     [self stopSampling];_demo=nil;
-    // A paused reading waits for the user; anything else starts fresh next time.
-    if(!_held.count)_paused=NO;
-    _last=_paused?_held:@{};
+    _last=@{};
     _panel.welcome=nil;
     [_panel resetForMenuOpening];
 }
@@ -292,8 +299,9 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
     (void)sender;
     if(_popup.isVisible || !_status.button.window) return;
     _waitingFirst=YES;_warmQueued=NO;_warmNeeded=NO;_alignmentQueued=NO;
-    if(!_paused&&!_demo)_last=[self previousFrame];
+    if(!_demo)_last=[self previousFrame];
     [self refreshLoginItem];
+    [_updates checkIfNeeded];
     [self updateDetailHeightLimit];
     [self render];
     [self positionPanelWithHeight:NSHeight(_panel.frame)];
@@ -311,20 +319,14 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
     return frame;
 }
 - (NSDictionary *)displayed { return _demo?PFDemos()[_demo]:_last; }
-- (void)render { [_panel setReading:[self displayed] demoKey:_demo paused:_paused]; }
+- (void)render { [_panel setReading:[self displayed] demoKey:_demo]; }
 - (void)choose:(NSString *)key {
     if(key&&!PFDemos()[key])return;
     [self stopSampling];
     _demo=[key copy];
-    if(!key) { _paused=NO; _held=nil; _last=[self previousFrame]; _waitingFirst=YES;_warmQueued=NO;_warmNeeded=NO;_alignmentQueued=NO; }
+    if(!key) { _last=[self previousFrame]; _waitingFirst=YES;_warmQueued=NO;_warmNeeded=NO;_alignmentQueued=NO; }
     [self render];
     [self beginSampling];
-}
-- (void)pause {
-    if(_demo){[self choose:nil]; return;}
-    _paused=!_paused;
-    if(_paused){[self stopSampling];_held=_last;} else { _held=nil;_last=[self previousFrame];_waitingFirst=YES;_warmQueued=NO;_warmNeeded=NO;_alignmentQueued=NO;[self beginSampling]; }
-    [self render];
 }
 - (void)woke:(NSNotification *)note {
     (void)note;[self dismissPanel:@"wake"];_lastComplete=nil;
@@ -336,7 +338,7 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
     if(_worker)dispatch_async(_worker,^{[self->_sampler resetWindow];});
 }
 - (void)beginSampling {
-    if(_timer||_demo||_paused||!_popup.isVisible)return;
+    if(_timer||_demo||!_popup.isVisible)return;
     _startedAt=NSProcessInfo.processInfo.systemUptime;
     _timer=[NSTimer timerWithTimeInterval:1.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     _timer.tolerance=.12;
@@ -351,7 +353,7 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
 }
 - (void)tick:(NSTimer *)timer {
     (void)timer;
-    if(_inFlight||_demo||_paused||!_popup.isVisible)return;
+    if(_inFlight||_demo||!_popup.isVisible)return;
     _inFlight=YES; NSUInteger token=_generation;
     dispatch_async(_worker,^{
         @autoreleasepool {
@@ -359,7 +361,7 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
             NSDictionary *r=[self->_sampler sample];
             dispatch_async(dispatch_get_main_queue(),^{
                 self->_inFlight=NO;
-                if(token!=self->_generation||self->_demo||self->_paused||!self->_popup.isVisible)return;
+                if(token!=self->_generation||self->_demo||!self->_popup.isVisible)return;
                 [self acceptSample:r token:token];
             });
         }

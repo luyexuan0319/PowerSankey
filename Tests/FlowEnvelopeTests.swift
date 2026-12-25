@@ -3,7 +3,96 @@ import SwiftUI
 import CoreGraphics
 
 @main struct GlassEnvelopeTest {
+    // Use the two shipping chart widths. Move the inlet, charging battery and
+    // outlet through one complete emission without sleeping or changing macOS.
+    static func verifyDisclosureLight(width:Double) {
+        func paths(_ amount:Double) -> FlowPulsePaths {
+            let inlet=width-43-(width/2-19)*amount
+            var p=FlowPulsePaths()
+            p.inlet=inlet
+            p.routes=["input","battery","chip"]
+            p.chargingPath="battery"
+            p.receiverEdges["battery"]=inlet
+            if amount>=0.035 {p.receiverEdges["chip"]=width-44.2*amount}
+            return p
+        }
+        func emit(_ p:FlowPulsePaths) -> EmittedFlowPacket {
+            let hub=p.inlet!+24
+            let g=FlowTransitGeometry(leading:44.2,hub:hub,trailing:max(hub+19,p.outlet ?? 0),
+                                      width:min(113,(p.inlet!-44.2)*1.13))
+            return EmittedFlowPacket(paths:p,transit:g)
+        }
+        let open=paths(1), closed=paths(0)
+        let full=emit(open)
+        let chargingTime=full.arrivals["battery"]!
+        precondition(abs(full.transit.wave(at:chargingTime)!-(open.inlet!-full.transit.width*0.18))<0.08)
+        precondition(full.arrivals["chip"]==full.transit.arrives(at:open.outlet!))
+        var early=emit(closed)
+        early.follow(open,elapsed:0.62)
+        precondition(early.arrivals["chip"]==early.transit.arrives(at:open.outlet!))
+        var late=emit(closed)
+        late.follow(open,elapsed:2.03)
+        precondition(late.arrivals["chip"]==nil && !late.routes.contains("chip"))
+        var lost=emit(open), unplugged=closed
+        unplugged.routes.remove("chip")
+        lost.follow(unplugged,elapsed:0.65)
+        lost.follow(open,elapsed:0.90)
+        precondition(!lost.routes.contains("chip") && lost.arrivals["chip"]==nil)
+
+        // Begin either gesture on every frame. A flash that already reached
+        // a receiver cannot be rescheduled by a fold or a quick reversal.
+        let fps=60.0
+        let duration=0.4, turn=7.0/fps
+        let atTurn=FlowStageTiming.revealDestinations(turn/duration)
+        var lo=0.0, hi=1.0
+        for _ in 0..<20 {
+            let t=(lo+hi)/2
+            if FlowStageTiming.revealDestinations(t)<1-atTurn {lo=t}else{hi=t}
+        }
+        let returnPhase=(lo+hi)/2
+        for opening in [false,true] {
+            for toggle in 0...Int(FlowStageTiming.active*fps) {
+                for reverse in [false,true] {
+                    var packet:EmittedFlowPacket?
+                    var first=[String:Double]()
+                    var previousHub:CGFloat?
+                    var previousOutlet:CGFloat?
+                    for i in Int(FlowStageTiming.prime*fps)...Int(FlowStageTiming.active*fps) {
+                        let t=Double(i)/fps
+                        let since=Double(i-toggle)/fps
+                        let fraction=reverse && since>turn
+                            ? 1-FlowStageTiming.revealDestinations(returnPhase+(since-turn)/duration)
+                            : FlowStageTiming.revealDestinations(since/duration)
+                        let p=paths(opening ? fraction:1-fraction)
+                        if packet==nil {packet=emit(p)}
+                        packet!.follow(p,elapsed:t)
+                        let sent=packet!
+                        precondition(sent.routes.contains("input"))
+                        if let x=sent.transit.wave(at:t) {
+                            // The moving glass must not catch and replay the same crest.
+                            let entry=x+sent.hubShift-p.inlet!
+                            if let last=previousHub {precondition(entry>=last-1e-7)}
+                            if entry >= -sent.transit.width/2 {previousHub=entry}
+                            if let edge=p.outlet, sent.routes.contains("chip"){
+                                let exit=x+sent.outletShift-edge
+                                if let last=previousOutlet {precondition(exit>=last-1e-7)}
+                                if exit >= -sent.transit.width/2 {previousOutlet=exit}
+                            }
+                        }
+                        for (id,arrival) in sent.arrivals where t>=arrival && first[id]==nil {
+                            first[id]=arrival
+                        }
+                        for (id,arrival) in first {precondition(sent.arrivals[id]==arrival)}
+                    }
+                    precondition(first["battery"] != nil)
+                }
+            }
+        }
+    }
+
     static func main() {
+        for width in [272.0,322.0] {verifyDisclosureLight(width:width)}
+        print("Pulse continuity, single delivery, late reveal and physical route removal passed")
         let e=FlowGlassEnvelope.self
         let end=e.duration
         precondition(e.source(-0.02)==0 && e.source(end)==0 && e.receiver(-0.02)==0 && e.receiver(end)==0)
@@ -33,8 +122,24 @@ import CoreGraphics
             let t=g.handoff(at:g.leading)
             precondition(abs(g.wave(at:t)!-(g.leading-g.width*0.085))<0.075)
             precondition(t>e.build+e.settle && t<g.arrives(at:g.trailing) && g.arrives(at:g.trailing)+e.duration<FlowStageTiming.active)
+            let l=g.crestTime(at:g.leading), r=g.crestTime(at:g.trailing)
+            let start=t-e.build-e.settle, arrival=g.arrives(at:g.trailing)
+            // Mirror the full response about the brightest point of each
+            // sweep, including the rise and the tail on both sides.
+            for ms in -750...750 {
+                let delta=Double(ms)/1000
+                precondition(abs(e.source(l-delta-start)-e.receiver(r+delta-arrival))<1e-10)
+            }
+            for edge in [g.leading,g.trailing] {
+                precondition(abs(g.wave(at:g.crestTime(at:edge))!+g.width*0.01-edge)<0.1)
+            }
         }
         let frame=CGRect(x:12,y:8,width:44,height:40)
+        let delayed=GlassResponseCue(id:"late",role:.consumer,beginsAt:1.747,handsOffAt:nil,
+                                     seamX:frame.minX,frame:frame,mask:Path(frame))
+        precondition(delayed.endsAt==FlowStageTiming.active)
+        precondition(abs(delayed.amount(at:delayed.peakAt)-1)<1e-9)
+        precondition(delayed.amount(at:delayed.endsAt-0.001)<1e-5 && delayed.amount(at:delayed.endsAt)==0)
         func raster(_ role:GlassResponseCue.Role,_ time:Double,_ color:ColorScheme = .dark)->[Int] {
             let w=68,h=56
             let ctx=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w*4,

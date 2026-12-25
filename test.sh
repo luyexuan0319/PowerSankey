@@ -8,6 +8,8 @@ cc -std=c11 -Wall -Wextra -Werror Tests/TelemetryMathTests.c -lm -o "$stage/tele
 /usr/bin/python3 Tests/CheckCatalogs.py
 /usr/bin/python3 Tests/CheckSymbols.py
 clang=(/usr/bin/xcrun --sdk macosx clang)
+"${clang[@]}" -fobjc-arc -Wall -Wextra -Werror -framework Foundation Tests/UpdateCheckerTests.m -o "$stage/updates"
+"$stage/updates" "$stage/digest"
 /usr/bin/xcrun --sdk macosx clang -DPF_TESTING=1 -fobjc-arc -Wall -Wextra -Werror -framework Foundation Sources/Localization.m Sources/PowerFlow.m Tests/PowerFlowTests.m -o "$stage/flow"
 "$stage/flow" "$PWD/Resources"
 /usr/bin/xcrun --sdk macosx swiftc -O -parse-as-library Sources/BalanceReadout.swift Sources/FlowStages.swift Sources/FlowGlassResponse.swift Tests/FlowEnvelopeTests.swift -o "$stage/glass-envelope"
