@@ -46,4 +46,6 @@ The standalone regression tests cover power calculations, flow layout, visibilit
 
 The main branch contains the source of the published v1.0.2 release. For that exact release, use the separately uploaded [PowerSankey-1.0.2-Source.zip](https://github.com/luyexuan0319/PowerSankey/releases/download/v1.0.2/PowerSankey-1.0.2-Source.zip). GitHub's automatically generated archives for older tags may contain only the earlier repository snapshot.
 
-See [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for attribution.
+## License
+
+The PowerSankey source code and accompanying documentation are licensed under the [MIT License](LICENSE). Third-party material remains subject to its original license; see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for attribution. This license does not grant trademark rights.
