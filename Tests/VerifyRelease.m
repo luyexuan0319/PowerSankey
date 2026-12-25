@@ -14,14 +14,17 @@ int main(int argc,const char *argv[]){
     NSFileManager *fm=NSFileManager.defaultManager;
     NSURL *temp=[fm.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
     assert([fm createDirectoryAtURL:temp withIntermediateDirectories:NO attributes:nil error:nil]);
-    NSURL *first=prepareDownload(zip,release,temp);
-    NSURL *second=prepareDownload(zip,release,temp);
-    assert(first && second && ![first isEqual:second]);
-    assert(verifiedApp(first,version) && verifiedApp(second,version));
-    assert(!verifiedApp(first,@"invalid"));
-    NSURL *shortcut=[first.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Applications"];
-    assert([[fm destinationOfSymbolicLinkAtPath:shortcut.path error:nil] isEqual:@"/Applications"]);
+    NSURL *cached=[temp URLByAppendingPathComponent:@"update.zip"];
+    assert(cacheDownload(zip,release,cached));
+    NSURL *stage=[temp URLByAppendingPathComponent:@"stage"];
+    assert([fm createDirectoryAtURL:stage withIntermediateDirectories:NO attributes:nil error:nil]);
+    NSURL *app=PFExtractUpdate(cached,release,stage);
+    assert(app && verifiedApp(app,version) && !verifiedApp(app,@"invalid"));
+    assert([fm removeItemAtURL:stage error:nil]);
+    assert([fm createDirectoryAtURL:stage withIntermediateDirectories:NO attributes:nil error:nil]);
+    assert([@"damaged" writeToURL:cached atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert(!PFExtractUpdate(cached,release,stage));
     assert([fm removeItemAtURL:temp error:nil]);
-    puts("Notarized ZIP passed in-app verification, wrong-version rejection and duplicate download checks");
+    puts("Notarized ZIP passed in-app verification, wrong-version rejection and tampered cache rejection");
  }
 }

@@ -28,10 +28,17 @@ static NSInteger httpCode, hits;
 @interface TestChecker : PFUpdateChecker
 @property(nonatomic,strong) NSURLSession *fake;
 @property(nonatomic,strong) NSURL *temp;
+@property(nonatomic) PFInstallResult outcome;
+@property(nonatomic) int installs;
 @end
 @implementation TestChecker
 - (NSURLSession *)session {return _fake;}
-- (NSURL *)downloadsDirectory {return _temp;}
+- (NSURL *)archive {return _temp;}
+- (PFInstallResult)startInstaller:(NSDictionary *)release {
+    assert([release[@"version"] isEqual:@"1.10.0"]);
+    _installs++;
+    return _outcome;
+}
 @end
 
 static NSData *json(id object){
@@ -55,11 +62,24 @@ int main(int argc,const char *argv[]){
         assert(!validVersion(bad));
     NSMutableDictionary *release=[@{@"draft":@NO,@"prerelease":@NO,@"tag_name":@"v1.10.0",
         @"assets":@[@{@"name":@"PowerSankey-1.10.0-Source.zip",@"digest":digest},
-                    @{@"name":@"PowerSankey-1.10.0-macOS-Notarized.zip",@"digest":digest,
+                    @{@"name":@"PowerSankey-1.10.0-macOS-Notarized.zip",@"digest":digest,@"size":@987336,
                       @"browser_download_url":@"https://example.invalid/other"}]} mutableCopy];
     reply=json(release);
     NSDictionary *info=releaseInfo(reply,200);
-    assert([info[@"version"] isEqual:@"1.10.0"]);
+    assert([info[@"version"] isEqual:@"1.10.0"] && [info[@"size"] longLongValue]==987336);
+    for(id bad in @[@YES,@-1,@"987336",@1.2,NSNull.null])assert(packageSize(bad)==0);
+    PFUpdateDownload *download=[PFUpdateDownload new];
+    __block int64_t progress=0, size=0;
+    download.progress=^(int64_t n,int64_t total,BOOL verifying){progress=n;size=total;assert(!verifying);};
+    NSURLSession *session=NSURLSession.sharedSession;
+    NSURLSessionDownloadTask *task=[session downloadTaskWithURL:assetURL(info[@"version"])];
+    download.metadata=info;
+    [download URLSession:session downloadTask:task didWriteData:493668 totalBytesWritten:493668 totalBytesExpectedToWrite:-1];
+    assert(progress==493668 && size==987336);
+    download.metadata=@{};
+    [download URLSession:session downloadTask:task didWriteData:50000 totalBytesWritten:543668 totalBytesExpectedToWrite:1000000];
+    assert(progress==543668 && size==1000000);
+    [task cancel];
     assert([assetURL(info[@"version"]).absoluteString isEqual:@"https://github.com/luyexuan0319/PowerSankey/releases/download/v1.10.0/PowerSankey-1.10.0-macOS-Notarized.zip"]);
     assert(!releaseInfo(reply,403)&&!releaseInfo(abc,200)&&!releaseInfo(json(@[]),200));
     for(NSString *key in @[@"draft",@"prerelease",@"assets",@"tag_name"]){
@@ -76,10 +96,14 @@ int main(int argc,const char *argv[]){
     config.protocolClasses=@[TestProtocol.class];
     TestChecker *checker=[[TestChecker alloc] initWithVersion:@"1.9.9" defaults:defaults];
     checker.fake=[NSURLSession sessionWithConfiguration:config];
-    checker.temp=file.URLByDeletingLastPathComponent;
+    checker.temp=file;
     __block PFUpdateStatus state=PFUpdateIdle;
-    checker.changed=^(PFUpdateStatus status, NSString *number){state=status;assert(number.length);};
-    checker.reveal=^(NSURL *url){(void)url;assert(0);};
+    checker.changed=^(PFUpdateStatus status,NSString *number,int64_t n,int64_t total){
+        state=status;assert(number.length && n>=0);
+        if(status==PFUpdateAvailable || status==PFUpdateDownloading)assert(total==987336);
+    };
+    __block BOOL quit=NO;
+    checker.quitForUpdate=^{quit=YES;};
     httpCode=0;
     [checker checkIfNeeded];[checker performAction];
     waitUntil(^BOOL{return state==PFUpdateFailed;});
@@ -102,8 +126,31 @@ int main(int argc,const char *argv[]){
     [checker performAction];[checker performAction];
     waitUntil(^BOOL{return state==PFUpdateDownloadFailed;});
     assert(hits==5);
+    assert(!quit && checker.installs==0);
+    [defaults setObject:info forKey:stagedKey];
+    [defaults setObject:@{@"date":NSDate.date,@"version":info[@"version"],@"digest":digest,@"size":info[@"size"]} forKey:cacheKey];
+    [checker checkIfNeeded];
+    assert(state==PFUpdateReady && !quit);
+    [defaults setObject:@{@"date":NSDate.distantPast,@"version":info[@"version"],@"digest":digest,@"size":info[@"size"]} forKey:cacheKey];
+    [checker checkIfNeeded];
+    assert(state==PFUpdateReady && hits==5);
+    checker.outcome=PFInstallFailed;
+    [checker performAction];[checker performAction];[checker checkIfNeeded];
+    assert(state==PFUpdateInstalling);
+    waitUntil(^BOOL{return state==PFUpdateInstallFailed;});
+    assert(!quit && checker.installs==1);
+    checker.outcome=PFInstallInvalid;
+    [checker performAction];
+    waitUntil(^BOOL{return state==PFUpdateDownloadFailed;});
+    assert(!quit && ![defaults objectForKey:stagedKey]);
+    [defaults setObject:info forKey:stagedKey];
+    [checker checkIfNeeded];
+    checker.outcome=PFInstallSwapped;
+    [checker performAction];[checker performAction];
+    waitUntil(^BOOL{return quit;});
+    assert(checker.installs==3 && hits==5);
     [checker.fake finishTasksAndInvalidate];
     [defaults removePersistentDomainForName:suite];
-    puts("Updates: stable tags, numeric versions, asset selection, offline retry, cache, duplicate clicks and corrupt downloads OK");
+    puts("Updates: stable tags, numeric versions, asset selection, offline retry, cache, duplicate clicks, corrupt downloads, install retry and restart OK");
  }
 }

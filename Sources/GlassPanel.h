@@ -20,7 +20,7 @@ typedef NS_ENUM(NSInteger,PFLoginItem){PFLoginUnavailable,PFLoginOff,PFLoginOn,P
 @property (nullable,copy) void (^toggleLogin)(void);
 @property (nonatomic) PFLoginItem loginItem;
 @property (nullable,copy) void (^updateAction)(void);
-- (void)setUpdateStatus:(PFUpdateStatus)status version:(NSString *)version;
+- (void)setUpdateStatus:(PFUpdateStatus)status version:(NSString *)version received:(int64_t)received total:(int64_t)total;
 @property (nullable,nonatomic,copy) NSString *welcome; // one-time introduction, replaces the note
 - (void)flash:(NSString *)message; // brief confirmation in the status line
 - (void)setReading:(NSDictionary *)reading demoKey:(nullable NSString *)key;

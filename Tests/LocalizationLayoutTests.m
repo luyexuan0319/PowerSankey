@@ -458,18 +458,46 @@ int main(int argc,const char *argv[]){
         assert([controls[0][@"box"][0] isEqual:controls[1][@"box"][0]]);
         __block int actions=0;
         panel.updateAction=^{actions++;};
-        for(PFUpdateStatus state=PFUpdateIdle;state<=PFUpdateReady;state++){
-            [panel setUpdateStatus:state version:@"1.10.20"];
+        for(PFUpdateStatus state=PFUpdateIdle;state<=PFUpdateInstallFailed;state++){
+            [panel setUpdateStatus:state version:@"1.10.20" received:state==PFUpdateVerifying?987336:493668 total:987336];
             NSDictionary *info=panel.diagnostic;
-            assert([info[@"optionAX"][1][@"value"] isEqual:@"1.10.20"]);
+            NSDictionary *update=info[@"optionAX"][1];
+            if(state==PFUpdateDownloading){
+                assert([update[@"downloadFraction"] doubleValue]==.5);
+                assert([update[@"value"] isEqual:@"494 / 987 KB"]);
+                assert([update[@"label"] containsString:@"50"]);
+                [panel simulateOptionAction:@"language"];
+                for(NSDictionary *row in panel.diagnostic[@"optionAX"])assert(row[@"downloadFraction"]==NSNull.null);
+                [panel simulateOptionAction:@"back"];
+                assert([panel.diagnostic[@"optionAX"][1][@"downloadFraction"] doubleValue]==.5);
+            }else if(state==PFUpdateVerifying){
+                assert([update[@"downloadFraction"] doubleValue]==1);
+                assert([update[@"value"] isEqual:@"987 KB"]);
+            }else{
+                assert(update[@"downloadFraction"]==NSNull.null);
+                assert([update[@"value"] isEqual:state==PFUpdateAvailable?@"1.10.20 · 987 KB":@"1.10.20"]);
+            }
+            for(NSDictionary *row in info[@"optionAX"])
+                assert([row[@"prominent"] boolValue]==((state==PFUpdateAvailable||state==PFUpdateReady)&&[row[@"key"] isEqual:@"update"]));
             assert([info[@"detailAlignment"][1][@"left"][@"lines"] intValue]==1);
+            if(state==PFUpdateReady){
+                assert([info[@"choiceRows"][1][1] isEqual:PFL(@"安装并重启")]);
+                [panel simulateOptionAction:@"update"];assert(actions==2);
+            }
             if(state==PFUpdateAvailable){
                 assert([info[@"choiceRows"][1][1] isEqual:PFL(@"下载新版")]);
                 assert([hitBox(panel,info[@"optionsBox"]).accessibilityLabel containsString:@"1.10.20"]);
+                [panel simulateOptionAction:@"language"];
+                for(NSDictionary *row in panel.diagnostic[@"optionAX"])assert(![row[@"prominent"] boolValue]);
+                [panel simulateOptionAction:@"back"];
+                assert([panel.diagnostic[@"optionAX"][1][@"prominent"] boolValue]);
                 [panel simulateOptionAction:@"update"];assert(actions==1);
             }
         }
-        [panel setUpdateStatus:PFUpdateIdle version:@"1.1.0"];
+        [panel setUpdateStatus:PFUpdateDownloading version:@"1.1.0" received:25000000 total:50000000];
+        assert([panel.diagnostic[@"optionAX"][1][@"value"] isEqual:@"25.0 / 50.0 MB"]);
+        assert([panel.diagnostic[@"detailAlignment"][1][@"left"][@"lines"] intValue]==1);
+        [panel setUpdateStatus:PFUpdateIdle version:@"1.1.0" received:0 total:0];
         panel.updateAction=nil;
         CGFloat normalHeight=[panel.diagnostic[@"height"] doubleValue];
         for(NSDictionary *row in panel.diagnostic[@"detailAlignment"])assert([row[@"left"][@"lines"] intValue]==1);

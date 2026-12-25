@@ -24,7 +24,9 @@ The app supports macOS 12 Monterey or later. Native Liquid Glass requires macOS 
 
 Starting with v1.1.0, PowerSankey checks the latest public GitHub release at launch and when you open the panel. Successful checks are cached for 24 hours. You can also choose **Check for Updates** under the gear. The check sends no power readings to GitHub.
 
-A dot on the gear means an update is available. Click **Download Update** to download the notarized app directly. PowerSankey checks the SHA-256 digest, Developer ID signature, Gatekeeper assessment, and release version before showing the extracted app in Finder. Quit the old app, drag the new app onto the Applications shortcut, choose Replace, and reopen it. The download leaves the installed copy untouched.
+A dot on the gear means an update is available. Starting with v1.1.1, the highlighted **Download Update** row shows the version and download size. During the download, the progress bar shows the percentage and bytes received. After verification, click **Install and Restart** in the same row when you are ready. PowerSankey rechecks the SHA-256 digest, Developer ID signature, Gatekeeper assessment, and version before replacing the app. If it cannot replace the app, the current version keeps running.
+
+If you are using v1.1.0, **Download Update** opens Finder after downloading. Quit PowerSankey, drag the new app onto the Applications shortcut, choose Replace, and reopen it. Future updates can be installed from the app.
 
 ## Build from source
 
@@ -53,7 +55,7 @@ The standalone regression tests cover power calculations, flow layout, visibilit
 - `Tests/`: standalone regression tests.
 - `build.sh` and `test.sh`: build and test entry points.
 
-The main branch contains the source of [v1.1.0](https://github.com/luyexuan0319/PowerSankey/releases/tag/v1.1.0). For v1.0.2, use the separately uploaded [PowerSankey-1.0.2-Source.zip](https://github.com/luyexuan0319/PowerSankey/releases/download/v1.0.2/PowerSankey-1.0.2-Source.zip). GitHub's automatically generated archives for older tags may contain only the earlier repository snapshot.
+The main branch contains the source of [v1.1.1](https://github.com/luyexuan0319/PowerSankey/releases/tag/v1.1.1). For v1.0.2, use the separately uploaded [PowerSankey-1.0.2-Source.zip](https://github.com/luyexuan0319/PowerSankey/releases/download/v1.0.2/PowerSankey-1.0.2-Source.zip). GitHub's automatically generated archives for older tags may contain only the earlier repository snapshot.
 
 ## License
 

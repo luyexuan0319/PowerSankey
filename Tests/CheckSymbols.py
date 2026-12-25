@@ -17,6 +17,7 @@ icons+="\n".join(l for l in source.splitlines() if re.search(r'SystemSymbolName:
 # Only the values of the action-to-symbol map name SF Symbols.
 menu=source.split('NSDictionary *icons=@{',1)[1].split('};',1)[0]
 icons+=" "+re.sub(r'@"[a-z]+"\s*:',"",menu)
+icons+=" ".join(re.findall(r'icon=(@"[a-z0-9.]+")',source))
 icons+=source.split('static NSString *PFBatterySymbol(',1)[1].split('}',1)[0]
 used=set(re.findall(r'@"([a-z0-9.]+)"',icons))
 unknown=used-catalog['symbols'].keys()

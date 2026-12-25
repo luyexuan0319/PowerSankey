@@ -5,6 +5,7 @@
 #import <ServiceManagement/ServiceManagement.h>
 #import <dispatch/dispatch.h>
 #import "GlassPanel.h"
+#import "UpdateInstaller.h"
 #import "Sampler.h"
 
 // A recent whole frame may be shown while the fresh chip counter window warms.
@@ -108,11 +109,13 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
     NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"PFReleaseVersion"];
     _updates=[[PFUpdateChecker alloc] initWithVersion:version defaults:NSUserDefaults.standardUserDefaults];
     __weak PFPanel *panel=_panel;
-    _updates.changed=^(PFUpdateStatus status,NSString *number){[panel setUpdateStatus:status version:number];};
-    _updates.reveal=^(NSURL *app){[NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[app]];};
+    _updates.changed=^(PFUpdateStatus status,NSString *number,int64_t received,int64_t total){
+        [panel setUpdateStatus:status version:number received:received total:total];
+    };
+    _updates.quitForUpdate=^{[NSApp terminate:nil];};
     __weak PFUpdateChecker *updates=_updates;
     _panel.updateAction=^{[updates performAction];};
-    [_panel setUpdateStatus:PFUpdateIdle version:version];
+    [_panel setUpdateStatus:PFUpdateIdle version:version received:0 total:0];
     [_updates checkIfNeeded];
     [self render];
     if(![NSUserDefaults.standardUserDefaults boolForKey:PFWelcomedKey])
@@ -410,8 +413,10 @@ static OSStatus PFEscape(EventHandlerCallRef call,EventRef event,void *owner){
 }
 @end
 
-int main(void) {
+int main(int argc,const char *argv[]) {
     @autoreleasepool {
+        if(argc==4&&!strcmp(argv[1],"--install-update"))
+            return PFRunInstaller(@(argv[2]),@(argv[3]));
         NSApplication *app=NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         PFApp *delegate=[PFApp new]; app.delegate=delegate;

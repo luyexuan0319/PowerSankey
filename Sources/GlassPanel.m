@@ -1411,6 +1411,7 @@ typedef NS_ENUM(NSInteger, PFOptionsPage) {
 @property (copy) NSString *actionKey;
 @property PFDetailCell *label,*value;
 @property NSImageView *icon,*mark;
+@property PFShareTrack *progress;
 @end
 @implementation PFOptionButton
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -1420,6 +1421,12 @@ typedef NS_ENUM(NSInteger, PFOptionsPage) {
     _icon=sym(self,NSZeroRect,@"gearshape",@"",12,NSColor.labelColor);
     _mark=sym(self,NSZeroRect,@"chevron.right",@"",10,NSColor.secondaryLabelColor);
     return self;
+}
+- (void)drawRect:(NSRect)dirty {
+    if(!self.prominent){[super drawRect:dirty];return;}
+    CGFloat opacity=self.highlighted?.32:self.pfHovered?.23:.15;
+    [[NSColor.controlAccentColor colorWithAlphaComponent:opacity] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9 yRadius:9] fill];
 }
 @end
 
@@ -1442,6 +1449,7 @@ static const NSInteger PFNoInline=-1, PFOptionsInline=-2;
     PFOptionsPage _page;
     PFUpdateStatus _updateStatus;
     NSString *_updateVersion;
+    int64_t _updateReceived, _updateTotal;
     NSButton *_back,*_closeDetail;
     NSBox *_headerRule;
     NSMutableArray<PFShareTrack *> *_tracks;
@@ -1629,13 +1637,33 @@ static NSString *PFHeaderMode(PFFlow f) {
     _actions.toolTip=_actions.showsUpdate?PFLFormat(@"设置 · 有新版本 %@",_updateVersion):PFL(@"设置");
     [_actions setAccessibilityLabel:_actions.toolTip];
 }
-- (void)setUpdateStatus:(PFUpdateStatus)status version:(NSString *)version {
+- (void)setUpdateStatus:(PFUpdateStatus)status version:(NSString *)version received:(int64_t)received total:(int64_t)total {
+    _updateReceived=MAX(0,received);
+    _updateTotal=MAX(0,total);
     _updateStatus=status;
     _updateVersion=[version copy];
-    _actions.showsUpdate=status==PFUpdateAvailable||status==PFUpdateDownloadFailed||status==PFUpdateReady;
+    _actions.showsUpdate=status==PFUpdateAvailable||status==PFUpdateDownloadFailed||status==PFUpdateReady||status==PFUpdateInstallFailed;
     _actions.needsDisplay=YES;
     [self updateGear];
     if(_activeRail==PFOptionsInline&&_page==PFMenuSettings)[self updateInline];
+}
+- (CGFloat)downloadFraction {
+    return _updateTotal>0?MIN(1.0,(double)_updateReceived/_updateTotal):0;
+}
+- (NSString *)updateValue {
+    NSString *version=_updateVersion?:@"";
+    BOOL downloading=_updateStatus==PFUpdateDownloading;
+    if(!downloading&&_updateStatus!=PFUpdateAvailable&&_updateStatus!=PFUpdateVerifying)return version;
+    int64_t size=_updateTotal?:_updateReceived;
+    if(!size)return version;
+    // Decimal file sizes match Finder. Both sides share the total's unit.
+    double divisor=size>=1000000?1000000:size>=1000?1000:1;
+    NSString *unit=divisor==1000000?@"MB":divisor==1000?@"KB":@"B";
+    NSUInteger precision=divisor==1000000?1:0;
+    NSString *bytes=[NSString stringWithFormat:@"%@ %@",PFDecimal(size/divisor,precision),unit];
+    if(_updateStatus==PFUpdateAvailable)return [NSString stringWithFormat:@"%@ · %@",version,bytes];
+    if(!downloading||!_updateTotal)return bytes;
+    return [NSString stringWithFormat:@"%@ / %@",PFDecimal(MIN(_updateReceived,size)/divisor,precision),bytes];
 }
 - (NSString *)updateTitle {
     switch(_updateStatus){
@@ -1644,9 +1672,12 @@ static NSString *PFHeaderMode(PFFlow f) {
         case PFUpdateCurrent:return PFL(@"已是最新版本");
         case PFUpdateFailed:return PFL(@"检查失败，点按重试");
         case PFUpdateAvailable:return PFL(@"下载新版");
-        case PFUpdateDownloading:return PFL(@"正在下载并验证…");
+        case PFUpdateDownloading:return _updateTotal?PFLFormat(@"下载中 %@",PFPercent(floor(100*[self downloadFraction]),0)):PFL(@"正在下载…");
+        case PFUpdateVerifying:return PFL(@"正在验证…");
         case PFUpdateDownloadFailed:return PFL(@"下载或验证失败，点按重试");
-        case PFUpdateReady:return PFL(@"在访达中显示新版");
+        case PFUpdateReady:return PFL(@"安装并重启");
+        case PFUpdateInstalling:return PFL(@"正在安装…");
+        case PFUpdateInstallFailed:return PFL(@"安装失败，点按重试");
     }
 }
 - (void)updateDisclosureControl {
@@ -2296,19 +2327,39 @@ static NSString *PFBatteryLevel(PFFlow f) {
         }
         CGFloat w=right-left;
         PFOptionButton *b=_optionButtons[i];b.actionKey=key;b.hidden=NO;
-        NSString *value=language?PFLanguageName(PFLanguageOverride()):[key isEqual:@"update"]?(_updateVersion?:@""):@"";
-        NSFont *font=[NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
+        b.prominent=[key isEqual:@"update"]&&(_updateStatus==PFUpdateAvailable||_updateStatus==PFUpdateReady);
+        if([key isEqual:@"update"]&&_updateStatus==PFUpdateReady)icon=@"arrow.clockwise.circle";
+        b.icon.contentTintColor=b.prominent?NSColor.controlAccentColor:NSColor.labelColor;
+        BOOL update=[key isEqual:@"update"];
+        BOOL transfer=update&&(_updateStatus==PFUpdateDownloading||_updateStatus==PFUpdateVerifying);
+        NSString *value=language?PFLanguageName(PFLanguageOverride()):update?[self updateValue]:@"";
+        NSFont *font=[NSFont systemFontOfSize:12 weight:b.prominent?NSFontWeightSemibold:NSFontWeightRegular];
         NSFont *small=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
         CGFloat valueW=value.length?ceil([value sizeWithAttributes:@{NSFontAttributeName:small}].width)+4:0;
         CGFloat start=icon?31:8,end=useSwitch?48:next||selected?28:8;
         CGFloat labelW=MAX(1,w-start-end-(valueW?valueW+8:0));
+        if(update&&[name sizeWithAttributes:@{NSFontAttributeName:font}].width>labelW){
+            if(_updateStatus==PFUpdateAvailable)name=PFL(@"下载");
+            if(_updateStatus==PFUpdateDownloading&&_updateTotal)name=PFPercent(floor(100*[self downloadFraction]),0);
+        }
         CGFloat labelH=[b.label prepare:name font:font color:NSColor.labelColor width:labelW align:NSTextAlignmentLeft];
         CGFloat h=MAX(30,labelH+10);
         b.frame=NSMakeRect(left,y,w,h);
-        b.label.frame=NSMakeRect(start,floor((h-labelH)/2),labelW,labelH);
+        CGFloat centerY=h/2-(transfer?2:0);
+        b.label.frame=NSMakeRect(start,floor(centerY-labelH/2),labelW,labelH);
+        if(transfer&&!b.progress){
+            b.progress=[PFShareTrack new];
+            [b addSubview:b.progress];
+        }
+        b.progress.hidden=!transfer;
+        if(transfer){
+            b.progress.frame=NSMakeRect(start,h-5,w-start-end,3);
+            b.progress.fraction=[self downloadFraction];
+            b.progress.needsDisplay=YES;
+        }
         b.icon.hidden=!icon;
         if(icon){
-            b.icon.frame=NSMakeRect(start-22,(h-16)/2,16,16);
+            b.icon.frame=NSMakeRect(start-22,centerY-8,16,16);
             b.icon.image=[[NSImage imageWithSystemSymbolName:icon accessibilityDescription:nil]
                 imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightMedium]];
         }
@@ -2321,8 +2372,8 @@ static NSString *PFBatteryLevel(PFFlow f) {
         }
         b.value.hidden=!value.length;
         if(value.length){
-            [b.value prepare:value font:small color:NSColor.secondaryLabelColor width:valueW align:NSTextAlignmentRight];
-            b.value.frame=NSMakeRect(w-end-valueW,(h-16)/2,valueW,16);
+            [b.value prepare:value font:small color:b.prominent?NSColor.labelColor:NSColor.secondaryLabelColor width:valueW align:NSTextAlignmentRight];
+            b.value.frame=NSMakeRect(w-end-valueW,centerY-8,valueW,16);
         }
         b.toolTip=[key isEqual:@"live"]?PFL(@"返回本机实时"):name;
         [b setAccessibilityElement:!useSwitch];[b setAccessibilityLabel:b.toolTip];
@@ -2511,6 +2562,8 @@ static NSString *PFBatteryLevel(PFFlow f) {
     if(i==PFOptionsInline)for(NSUInteger j=0;j<contents.count&&j<_optionButtons.count;j++){
         NSControl *b=[contents[j][0] isEqual:@"login"]&&!_loginSwitch.hidden?_loginSwitch:_optionButtons[j];
         [optionAX addObject:@{@"key":contents[j][0],@"label":b.accessibilityLabel?:@"",
+                              @"prominent":@(_optionButtons[j].prominent),
+                              @"downloadFraction":_optionButtons[j].progress&&!_optionButtons[j].progress.hidden?@(_optionButtons[j].progress.fraction):NSNull.null,
                               @"role":b.accessibilityRole?:@"",@"value":b.accessibilityValue?:@"",
                               @"expanded":@(b.isAccessibilityExpanded),@"selected":@(b.isAccessibilitySelected),
                               @"box":PFBox(b.frame)}];

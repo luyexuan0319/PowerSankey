@@ -207,6 +207,11 @@
 "已是最新版本" = "Up to Date";
 "检查失败，点按重试" = "Check Failed · Retry";
 "下载新版" = "Download Update";
-"正在下载并验证…" = "Downloading…";
+"下载中 %@" = "Downloading %@";
+"正在下载…" = "Downloading…";
+"正在验证…" = "Verifying…";
+"下载" = "Download";
 "下载或验证失败，点按重试" = "Update Failed · Retry";
-"在访达中显示新版" = "Show Update in Finder";
+"安装并重启" = "Install and Restart";
+"正在安装…" = "Installing…";
+"安装失败，点按重试" = "Install Failed · Retry";

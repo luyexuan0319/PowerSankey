@@ -1,5 +1,6 @@
 #import "UpdateChecker.h"
-#import <unistd.h>
+#import "UpdateInstaller.h"
+#import <sys/stat.h>
 #import <CommonCrypto/CommonDigest.h>
 
 // GitHub tags use a public version independent of the older bundle numbering.
@@ -13,6 +14,12 @@ static BOOL validVersion(NSString *version) {
             [part rangeOfCharacterFromSet:invalid].location != NSNotFound) return NO;
     }
     return YES;
+}
+
+static int64_t packageSize(id value) {
+    if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID()) return 0;
+    int64_t bytes = [value longLongValue];
+    return bytes > 0 && bytes <= 64*1024*1024 && [value doubleValue]==bytes ? bytes : 0;
 }
 
 static NSDictionary *releaseInfo(NSData *data, NSInteger status) {
@@ -31,7 +38,7 @@ static NSDictionary *releaseInfo(NSData *data, NSInteger status) {
         if ([digest isKindOfClass:NSString.class] && digest.length == 71 && [digest hasPrefix:@"sha256:"] &&
             [[digest substringFromIndex:7] rangeOfCharacterFromSet:
              [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet]].location == NSNotFound)
-            return @{@"version":version, @"digest":digest};
+            return @{@"version":version, @"digest":digest, @"size":@(packageSize(asset[@"size"]))};
     }
     return nil;
 }
@@ -78,41 +85,83 @@ static BOOL verifiedApp(NSURL *app, NSString *version) {
     return [version isEqual:info[@"PFReleaseVersion"]];
 }
 
-// Only publish a verified app. A unique folder keeps existing downloads intact.
-static NSURL *prepareDownload(NSURL *zip, NSDictionary *release, NSURL *downloads) {
-    if (!downloads || !matchesDigest(zip,release[@"digest"])) return nil;
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *stage = [fm.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
-    if (![fm createDirectoryAtURL:stage withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil]) return nil;
-    NSURL *app = [stage URLByAppendingPathComponent:@"PowerSankey.app"];
-    NSString *version = release[@"version"];
-    NSURL *result = nil;
-    if (runTool(@"/usr/bin/ditto",@[@"-x",@"-k",zip.path,stage.path]) && verifiedApp(app,version)) {
-        for (int i=1;i<=100;i++) {
-            NSString *name = [@"PowerSankey " stringByAppendingString:version];
-            if (i>1) name = [name stringByAppendingFormat:@" (%d)",i];
-            NSURL *folder = [downloads URLByAppendingPathComponent:name isDirectory:YES];
-            NSError *error = nil;
-            if (![fm createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:&error]) {
-                if (error.code == NSFileWriteFileExistsError) continue;
-                break;
-            }
-            NSURL *target = [folder URLByAppendingPathComponent:@"PowerSankey.app"];
-            if ([fm moveItemAtURL:app toURL:target error:nil]) {
-                [fm createSymbolicLinkAtURL:[folder URLByAppendingPathComponent:@"Applications"]
-                         withDestinationURL:[NSURL fileURLWithPath:@"/Applications"] error:nil];
-                result = target;
-            } else {
-                // Only remove the directory if still empty.
-                rmdir(folder.fileSystemRepresentation);
-            }
-            break;
-        }
-    }
-    [fm removeItemAtURL:stage error:nil];
-    return result;
+NSURL *PFUpdateArchive(void) {
+    NSURL *root = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    return [root URLByAppendingPathComponent:@"local.powersankey.mac.review24/Updates/update.zip"];
 }
 
+// Only unpack a private copy. Verify both the download and the exact copy
+// that will be swapped into place, even after a quit or a cache change.
+NSURL *PFExtractUpdate(NSURL *archive, NSDictionary *release, NSURL *directory) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *zip = [directory URLByAppendingPathComponent:@"payload.zip"];
+    NSNumber *regular = nil;
+    if (!directory || !validVersion(release[@"version"]) ||
+        ![archive getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil] ||
+        !regular.boolValue || ![fm copyItemAtURL:archive toURL:zip error:nil] ||
+        !matchesDigest(zip,release[@"digest"])) return nil;
+    NSURL *app = [directory URLByAppendingPathComponent:@"PowerSankey.app"];
+    struct stat info;
+    if (!runTool(@"/usr/bin/ditto",@[@"-x",@"-k",zip.path,directory.path]) ||
+        lstat(app.fileSystemRepresentation,&info) || !S_ISDIR(info.st_mode) ||
+        !verifiedApp(app,release[@"version"])) return nil;
+    return app;
+}
+
+static BOOL cacheDownload(NSURL *zip, NSDictionary *release, NSURL *target) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *stage = [fm.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    NSDictionary *private = @{NSFilePosixPermissions:@0700};
+    if (!target || ![fm createDirectoryAtURL:stage withIntermediateDirectories:NO attributes:private error:nil]) return NO;
+    BOOL saved = NO;
+    if (PFExtractUpdate(zip,release,stage) &&
+        [fm createDirectoryAtURL:target.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:private error:nil]) {
+        NSData *bytes = [NSData dataWithContentsOfURL:[stage URLByAppendingPathComponent:@"payload.zip"]];
+        saved = [bytes writeToURL:target options:NSDataWritingAtomic error:nil];
+    }
+    [fm removeItemAtURL:stage error:nil];
+    return saved;
+}
+
+// The serial URL session delegate queue delivers the last bytes before
+// verification. Keep file checks off the main thread and report real bytes only.
+@interface PFUpdateDownload : NSObject <NSURLSessionDownloadDelegate>
+@property (copy) NSDictionary *metadata;
+@property (copy) NSURL *archive;
+@property (copy) void (^progress)(int64_t received, int64_t total, BOOL verifying);
+@property (copy) void (^finished)(BOOL saved);
+@end
+
+@implementation PFUpdateDownload {
+    BOOL _saved;
+    int64_t _lastPercent;
+}
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
+     didWriteData:(int64_t)bytes totalBytesWritten:(int64_t)received totalBytesExpectedToWrite:(int64_t)expected {
+    int64_t total = packageSize(_metadata[@"size"]) ?: MAX(0,expected);
+    int64_t percent = total ? (int64_t)(100.0*received/total) : received/16384;
+    if (percent==_lastPercent) return;
+    _lastPercent = percent;
+    _progress(received,total,NO);
+}
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
+    didFinishDownloadingToURL:(NSURL *)file {
+    if (![task.response isKindOfClass:NSHTTPURLResponse.class] ||
+        ((NSHTTPURLResponse *)task.response).statusCode!=200) return;
+    NSNumber *size = nil;
+    [file getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+    int64_t received = packageSize(size);
+    int64_t total = packageSize(_metadata[@"size"]) ?: received;
+    if (!received || received!=total) return;
+    _progress(received,total,YES);
+    _saved = cacheDownload(file,_metadata,_archive);
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    _finished(!error && _saved);
+}
+@end
+
+static NSString *const stagedKey = @"PowerSankeyDownloadedRelease";
 static NSString *const cacheKey = @"PowerSankeyLatestRelease";
 
 @implementation PFUpdateChecker {
@@ -122,7 +171,7 @@ static NSString *const cacheKey = @"PowerSankeyLatestRelease";
     NSDate *_retryAfter;
     BOOL _manual;
     NSDictionary *_available;
-    NSURL *_download;
+    BOOL _ready, _installing;
 }
 
 - (instancetype)initWithVersion:(NSString *)version defaults:(NSUserDefaults *)defaults {
@@ -136,29 +185,33 @@ static NSString *const cacheKey = @"PowerSankeyLatestRelease";
 - (void)showRelease:(NSDictionary *)release {
     NSString *version = release[@"version"];
     BOOL newer = validVersion(_current) && [version compare:_current options:NSNumericSearch] == NSOrderedDescending;
-    if (![_available isEqual:release]) _download = nil;
+    _ready = newer && [[_defaults dictionaryForKey:stagedKey] isEqual:release] &&
+        [self.archive checkResourceIsReachableAndReturnError:nil];
     _available = newer ? release : nil;
-    PFUpdateStatus status = newer ? (_download ? PFUpdateReady : PFUpdateAvailable) :
+    PFUpdateStatus status = newer ? (_ready ? PFUpdateReady : PFUpdateAvailable) :
         (_manual ? PFUpdateCurrent : PFUpdateIdle);
-    if (_changed) _changed(status, newer ? version : _current);
+    if (_changed) _changed(status, newer ? version : _current, 0, newer ? packageSize(release[@"size"]) : 0);
 }
 
 - (void)checkIfNeeded {
-    if (_request) return;
+    if (_request || _installing) return;
     NSDictionary *cache = [_defaults dictionaryForKey:cacheKey];
     NSDate *date = cache[@"date"];
-    if (validVersion(cache[@"version"]) && [cache[@"digest"] isKindOfClass:NSString.class] &&
-        [date isKindOfClass:NSDate.class] && date.timeIntervalSinceNow <= 0 && date.timeIntervalSinceNow > -86400) {
-        [self showRelease:@{@"version":cache[@"version"],@"digest":cache[@"digest"]}];
-        return;
+    if (validVersion(cache[@"version"]) && [cache[@"digest"] isKindOfClass:NSString.class]) {
+        NSDictionary *release = @{@"version":cache[@"version"],@"digest":cache[@"digest"],
+                                  @"size":@(packageSize(cache[@"size"]))};
+        BOOL fresh = cache[@"size"] && [date isKindOfClass:NSDate.class] && date.timeIntervalSinceNow <= 0 && date.timeIntervalSinceNow > -86400;
+        // Allow an already downloaded release to be installed offline.
+        if (fresh || [[_defaults dictionaryForKey:stagedKey] isEqual:release]) {
+            [self showRelease:release];
+            if (fresh || _ready) return;
+        }
     }
     if (_retryAfter.timeIntervalSinceNow <= 0) [self check];
 }
 
 - (NSURLSession *)session { return NSURLSession.sharedSession; }
-- (NSURL *)downloadsDirectory {
-    return [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
-}
+- (NSURL *)archive { return PFUpdateArchive(); }
 
 - (void)check {
     NSURL *url = [NSURL URLWithString:@"https://api.github.com/repos/luyexuan0319/PowerSankey/releases/latest"];
@@ -181,7 +234,7 @@ static NSString *const cacheKey = @"PowerSankeyLatestRelease";
                     [self showRelease:release];
                 } else {
                     self->_retryAfter = [NSDate dateWithTimeIntervalSinceNow:3600];
-                    if (self->_manual && self.changed) self.changed(PFUpdateFailed, self->_current);
+                    if (self->_manual && self.changed) self.changed(PFUpdateFailed, self->_current, 0, 0);
                 }
                 self->_manual = NO;
             });
@@ -189,37 +242,74 @@ static NSString *const cacheKey = @"PowerSankeyLatestRelease";
     [_request resume];
 }
 
+// A second instance of our own executable performs the swap. It signals
+// success before the old menu bar app quits, then waits for its exit.
+- (PFInstallResult)startInstaller:(NSDictionary *)release {
+    NSTask *task = [NSTask new];
+    task.executableURL = NSBundle.mainBundle.executableURL;
+    task.arguments = @[@"--install-update",release[@"version"],release[@"digest"]];
+    NSPipe *reply = [NSPipe pipe];
+    task.standardOutput = reply;
+    if (![task launchAndReturnError:nil]) return PFInstallFailed;
+    NSData *data = [reply.fileHandleForReading readDataOfLength:1];
+    return data.length ? *(const unsigned char *)data.bytes : PFInstallFailed;
+}
+
+- (void)install:(NSDictionary *)release {
+    _installing = YES;
+    if (_changed) _changed(PFUpdateInstalling,release[@"version"],0,0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        PFInstallResult result = [self startInstaller:release];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (result == PFInstallSwapped) {
+                if (self.quitForUpdate) self.quitForUpdate();
+                return;
+            }
+            self->_installing = NO;
+            if (result == PFInstallInvalid) {
+                self->_ready = NO;
+                [self->_defaults removeObjectForKey:stagedKey];
+            }
+            if (self.changed) self.changed(self->_ready ? PFUpdateInstallFailed : PFUpdateDownloadFailed,release[@"version"],0,0);
+        });
+    });
+}
+
 - (void)performAction {
+    if (_installing) return;
     if (!_available) {
         _manual = YES;
-        if (_changed) _changed(PFUpdateChecking,_current);
+        if (_changed) _changed(PFUpdateChecking,_current,0,0);
         if (!_request) [self check];
         return;
     }
     if (_request) return;
-    if (_download && [_download checkResourceIsReachableAndReturnError:nil]) {
-        if (_reveal) _reveal(_download);
-        return;
-    }
+    if (_ready) { [self install:_available]; return; }
     NSDictionary *release = _available;
     NSString *version = release[@"version"];
-    if (_changed) _changed(PFUpdateDownloading,version);
+    if (_changed) _changed(PFUpdateDownloading,version,0,packageSize(release[@"size"]));
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:assetURL(version)
         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60];
     request.HTTPShouldHandleCookies = NO;
-    _request = [self.session downloadTaskWithRequest:request
-        completionHandler:^(NSURL *file, NSURLResponse *response, NSError *error) {
-            NSURL *downloads = self.downloadsDirectory;
-            NSURL *app = !error && [response isKindOfClass:NSHTTPURLResponse.class] &&
-                ((NSHTTPURLResponse *)response).statusCode == 200 ? prepareDownload(file,release,downloads) : nil;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self->_request = nil;
-                self->_download = app;
-                if (!app) [self->_defaults removeObjectForKey:cacheKey];
-                if (self.changed) self.changed(app ? PFUpdateReady : PFUpdateDownloadFailed,version);
-                if (app && self.reveal) self.reveal(app);
-            });
-        }];
+    PFUpdateDownload *download = [PFUpdateDownload new];
+    download.metadata = release;
+    download.archive = self.archive;
+    download.progress = ^(int64_t received, int64_t total, BOOL verifying) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.changed) self.changed(verifying ? PFUpdateVerifying : PFUpdateDownloading,version,received,total);
+        });
+    };
+    download.finished = ^(BOOL saved) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_request = nil;
+            self->_ready = saved;
+            if (saved) [self->_defaults setObject:release forKey:stagedKey];
+            else [self->_defaults removeObjectForKey:cacheKey];
+            if (self.changed) self.changed(saved ? PFUpdateReady : PFUpdateDownloadFailed,version,0,0);
+        });
+    };
+    _request = [self.session downloadTaskWithRequest:request];
+    _request.delegate = download;
     [_request resume];
 }
 @end
